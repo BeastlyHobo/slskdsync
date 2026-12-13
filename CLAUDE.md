@@ -63,3 +63,22 @@ Strong success criteria let you loop independently. Weak criteria ("make it work
 ---
 
 **These guidelines are working if:** fewer unnecessary changes in diffs, fewer rewrites due to overcomplication, and clarifying questions come before implementation rather than after mistakes.
+
+---
+
+## Model routing
+
+Which model does which job in this repository:
+
+| Phase | Model | How |
+|---|---|---|
+| Planning / architecture | Fable | `planner` subagent |
+| Coordination / orchestration | Opus or Sonnet | the main session (`model` in `.claude/settings.json`) |
+| Implementation | Opus or Sonnet | `implementer` subagent, or the main session for small edits |
+| Critical code review | Fable | `reviewer` subagent, before committing |
+
+**Fallback:** if a Fable subagent fails because Fable has no credits, has hit a usage
+limit or is unavailable, run the same subagent again with the Agent tool's
+`model: "opus"` (Opus 5.5), and tell the user that the fallback was used.
+
+Trivial changes (a typo, a one-line fix) do not need a plan or a subagent.

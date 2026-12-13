@@ -12,3 +12,4 @@ downloads/
 /skills-lock.json
 /.claude/skills/*
 !/.claude/skills/slskdsync-dev/
+!/.claude/skills/template-js-check/
