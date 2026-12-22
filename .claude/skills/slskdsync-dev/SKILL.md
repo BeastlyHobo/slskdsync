@@ -139,7 +139,7 @@ or better, use `data-*` attributes + `addEventListener`. Same trap via Jinja:
 `slskd_url/api_key/user/pass`, `library_path` (default `/music`),
 `download_watch_path`, `folder_template`, `replace_existing`, `quality`,
 `navidrome_url/user/pass`, `spotify_client_id/secret`, `apple_team_id/key_id/private_key`,
-`acoustid_api_key`, `anthropic_api_key`, `monochrome_url/fallbacks`,
+`acoustid_api_key`, `ollama_url/model`, `monochrome_url/fallbacks`,
 `listenbrainz_username`, `library_scan_interval`, `app_username/password_hash`.
 
 ## Git workflow (stop-hook enforced)

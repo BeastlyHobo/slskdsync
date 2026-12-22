@@ -216,16 +216,26 @@
 
   <div class="settings-group">
     <div class="settings-group-title">
-      AI search assist <span class="optional-label">(optional — suggests alternative search queries)</span>
+      AI search assist <span class="optional-label">(optional — local LLM via Ollama)</span>
+      <button type="button" class="test-btn" onclick="testConn('ollama', this)">Test</button>
     </div>
+    <div class="test-result" id="result-ollama"></div>
     <p class="hint">
-      When a track fails to download, the AI button suggests alternative slskd queries.
-      Get a free API key at <a href="https://console.anthropic.com" target="_blank">console.anthropic.com</a>.
+      Powers the AI button (alternative search queries for failed tracks), and picks a file when
+      search results exist but none of their names match the song. Leave the URL empty to turn it off.
+      Downloads carry on without it when Ollama is unreachable.
     </p>
     <div class="field">
-      <label>Anthropic API key</label>
-      <input name="anthropic_api_key" value="{{ settings.anthropic_api_key }}"
-             placeholder="sk-ant-…" autocomplete="off">
+      <label>Ollama URL</label>
+      <input name="ollama_url" value="{{ settings.ollama_url }}"
+             placeholder="http://192.168.1.50:11434" autocomplete="off">
+      <p class="hint">If Ollama is on another computer, set <code>OLLAMA_HOST=0.0.0.0</code> there and
+        allow port 11434 through its firewall. <code>localhost</code> here means this container.</p>
+    </div>
+    <div class="field">
+      <label>Model</label>
+      <input name="ollama_model" value="{{ settings.ollama_model }}"
+             placeholder="gpt-oss:20b" autocomplete="off">
     </div>
   </div>
 

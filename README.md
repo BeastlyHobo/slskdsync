@@ -39,6 +39,7 @@ docker compose up -d
 - `quality` preference (currently informational and future result-selection hook)
 - `replace_existing` (`0` skip, `1` overwrite)
 - `navidrome_url`, `navidrome_user`, `navidrome_pass`
+- `ollama_url`, `ollama_model` (optional local LLM: suggests searches and picks a file when no name matches)
 
 ## Notes
 - Downloads always come from slskd; this app queues searches and organizes files when detected.
