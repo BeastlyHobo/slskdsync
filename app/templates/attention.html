@@ -4,6 +4,20 @@
 <div class="page-head">
   <h1 class="page-title">Needs attention</h1>
   <p class="page-sub">Everything waiting on you, in one place: failed searches, flagged bad grabs, and fingerprint mismatches.</p>
+  {# The triage deck: every suspect file not already being replaced. #}
+  {% set deck = [] %}
+  {% for t in low if not t.in_flight %}
+    {% set _ = deck.append({'path': t.path, 'artist': t.artist or '', 'album': t.album or '', 'title': t.title or '',
+        'flagged': false, 'score': t.acoustid_score,
+        'heard_title': t.acoustid_title or '', 'heard_artist': t.acoustid_artist or ''}) %}
+  {% endfor %}
+  {% for t in flagged if not t.in_flight %}
+    {% set _ = deck.append({'path': t.path, 'artist': t.artist or '', 'album': t.album or '', 'title': t.title or '',
+        'flagged': true}) %}
+  {% endfor %}
+  {% if deck %}
+  <button type="button" class="tri-start" id="tri-start">{{ ic.icon('play', 16) }} Triage {{ deck|length }} by ear</button>
+  {% endif %}
 </div>
 
 {% if not needs and not flagged and not low %}
@@ -58,12 +72,16 @@
       <div class="missing-title">{{ t.title or '—' }}</div>
       <div class="missing-sub">{{ t.artist or '' }}{% if t.album %} · {{ t.album }}{% endif %}</div>
     </div>
+    {% if t.in_flight %}
+    <span class="att-replacing">{{ ic.icon('refresh', 14) }} Replacing…</span>
+    {% else %}
     <div class="missing-search">
       <input class="ms-input" type="text" value="{{ ((t.artist or '') ~ ' ' ~ (t.title or '')) | trim }}"
         placeholder="Search query…">
       <button class="ms-btn" onclick="attRedl(this)">{{ ic.icon('refresh', 14) }} Re-download</button>
       <button class="ms-btn ghost" onclick="attUnflag(this)">Unflag</button>
     </div>
+    {% endif %}
   </div>
   {% endfor %}
 </div>
@@ -72,7 +90,8 @@
 {% if low %}
 <div class="att-section">
   <div class="att-head">
-    <span class="att-title">{{ ic.icon('target', 15) }} Fingerprint says wrong song <span class="att-count">{{ low|length }}</span></span>
+    <span class="att-title">{{ ic.icon('target', 15) }} Fingerprint says <span class="att-nowrap">wrong song <span class="att-count">{{ low|length }}</span></span></span>
+    <button class="ms-btn ghost" onclick="selfHeal(this)">{{ ic.icon('refresh', 14) }} Fix automatically</button>
   </div>
   <p class="att-hint">AcoustID matched these files to a different song than their tags claim (&lt;50% confidence).</p>
   {% for t in low %}
@@ -89,12 +108,16 @@
       {% endif %}
       <a class="missing-sub att-lib-link" href="/library?path={{ t.path | urlencode }}">Open in Library — identify or rename</a>
     </div>
+    {% if t.in_flight %}
+    <span class="att-replacing">{{ ic.icon('refresh', 14) }} Replacing…</span>
+    {% else %}
     <div class="missing-search">
       <input class="ms-input" type="text" value="{{ ((t.artist or '') ~ ' ' ~ (t.title or '')) | trim }}"
         placeholder="Search query…">
       <button class="ms-btn" onclick="attRedl(this)">{{ ic.icon('refresh', 14) }} Re-download</button>
       <button class="ms-btn ghost" onclick="attFlag(this)">{{ ic.icon('flag', 14) }} Flag bad</button>
     </div>
+    {% endif %}
   </div>
   {% endfor %}
 </div>
@@ -113,7 +136,11 @@
 .att-row.missing-row { background:var(--surface); border:1px solid var(--border);
   border-radius:var(--radius-sm); padding:.55rem .7rem; margin-bottom:.45rem; }
 .att-lib-link { display:inline-flex; align-items:center; color:var(--accent); }
+.att-nowrap { white-space:nowrap; }
 .att-row.done { opacity:.45; }
+.att-replacing { display:inline-flex; align-items:center; gap:.35rem; align-self:center; flex-shrink:0;
+  background:var(--surface2); border:1px solid var(--border); border-radius:var(--radius-pill);
+  padding:.2rem .6rem; font-size:.75rem; font-weight:600; color:var(--text-muted); white-space:nowrap; }
 .att-head .ms-btn { margin-left:auto; }
 @media (min-width:920px) {
   .att-row { align-items:center; }
@@ -122,6 +149,7 @@
 /* Input on its own line, then the buttons share the row under it. */
 @media (max-width:919px) {
   .att-row .ms-btn { flex:1; }
+  .att-replacing { align-self:flex-start; }
   .att-lib-link { min-height:44px; margin-bottom:-6px; }
 }
 </style>
@@ -182,6 +210,15 @@ function attRedl(btn) {
   }).catch(() => { btn.disabled = false; btn.innerHTML = orig; });
 }
 
+function selfHeal(btn) {
+  btn.disabled = true;
+  fetch('/api/library/self-heal', { method:'POST' }).then(r=>r.json()).then(d => {
+    showToast(d.message, 4000);
+    // Reload so the queued rows show "Replacing…".
+    if (d.queued) setTimeout(() => location.reload(), 1500); else btn.disabled = false;
+  }).catch(() => { btn.disabled = false; showToast('Could not reach the server'); });
+}
+
 function attUnflag(btn) {
   const m = _rowMeta(btn);
   btn.disabled = true; btn.textContent = '…';
@@ -235,5 +272,286 @@ async function aiSuggestAll(btn) {
   btn.disabled = false;
 }
 </script>
+
+{% if deck %}
+<div class="tri-overlay" id="tri" role="dialog" aria-modal="true" aria-label="Triage by ear" hidden>
+  <div class="tri-top">
+    <span class="tri-count" id="tri-count" aria-live="polite"></span>
+    <button type="button" class="tri-close" id="tri-close" aria-label="Close">{{ ic.icon('x', 24) }}</button>
+  </div>
+  <div class="tri-stage">
+    <div class="tri-card" id="tri-card">
+      <span class="tri-label keep" aria-hidden="true">Keep</span>
+      <span class="tri-label replace" aria-hidden="true">Replace</span>
+      <div class="tri-art" id="tri-art">{{ ic.icon('music', 56) }}</div>
+      <h2 class="tri-title" id="tri-title"></h2>
+      <div class="tri-sub" id="tri-sub"></div>
+      <div class="tri-verdict" id="tri-verdict"></div>
+      <div class="tri-switch" id="tri-switch" role="group" aria-label="What to play" hidden>
+        <button type="button" data-src="file">Your file</button>
+        <button type="button" data-src="ref">Should sound like</button>
+      </div>
+      <button type="button" class="tri-play" id="tri-play" aria-label="Play"></button>
+      <div class="progress" aria-hidden="true"><span id="tri-bar"></span></div>
+      <div class="tri-nope" id="tri-nope" hidden>Can’t preview this format</div>
+    </div>
+    <div class="tri-done" id="tri-done" hidden>
+      <div class="empty-icon">{{ ic.icon('check', 40) }}</div>
+      <h2 class="empty-title">All caught up</h2>
+      <p id="tri-summary"></p>
+      <button type="button" class="empty-action" id="tri-finish">Close</button>
+    </div>
+  </div>
+  <div class="tri-foot" id="tri-foot">
+    <button type="button" class="tri-skip" id="tri-skip">Skip</button>
+    <div class="tri-actions">
+      <button type="button" class="tri-btn replace" id="tri-replace">Replace</button>
+      <button type="button" class="tri-btn keep" id="tri-keep">Keep</button>
+    </div>
+  </div>
+  <audio id="tri-audio" playsinline preload="none"></audio>
+</div>
+<script type="application/json" id="tri-data">{{ deck|tojson }}</script>
+<script>
+(function () {
+  const $ = id => document.getElementById('tri-' + id);
+  const deck = JSON.parse($('data').textContent);
+  const overlay = document.getElementById('tri'), card = $('card'), audio = $('audio');
+  // Outside .app-shell, so the page behind can be made inert.
+  document.body.appendChild(overlay);
+  const behind = document.querySelectorAll('.app-shell, .bottom-nav');
+  const still = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const MIMES = {flac: 'audio/flac', mp3: 'audio/mpeg', m4a: 'audio/mp4', aac: 'audio/aac',
+    ogg: 'audio/ogg', opus: 'audio/ogg; codecs=opus', wav: 'audio/wav', aif: 'audio/aiff',
+    aiff: 'audio/aiff', wma: 'audio/x-ms-wma'};
+  const refs = new Map();   // card index -> promise of a 30s reference clip URL ('' if none)
+  let i = 0, kept = 0, replaced = 0, skipped = 0;
+  let busy = false, lockUntil = 0, source = 'file', refUrl = '', drag = null;
+
+  const fileUrl = item => '/api/library/audio?path=' + encodeURIComponent(item.path);
+
+  function setButtons(disabled) {
+    ['keep', 'replace', 'skip'].forEach(id => $(id).disabled = disabled);
+  }
+  function showPlaying(on) {
+    $('play').innerHTML = window.icon(on ? 'pause' : 'play', 30);
+    $('play').setAttribute('aria-label', on ? 'Pause' : 'Play');
+  }
+  function cantPlay(yes) {
+    $('nope').hidden = !yes;
+    $('play').disabled = yes;
+  }
+
+  // One <audio> element for every card: iOS unlocks an element, not the page.
+  function load(which) {
+    source = which;
+    audio.pause();
+    showPlaying(false);
+    $('bar').style.width = '0';
+    $('switch').querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', b.dataset.src === which));
+    const item = deck[i];
+    const ext = item.path.split('.').pop().toLowerCase();
+    const playable = which === 'ref' || !!audio.canPlayType(MIMES[ext] || 'audio/' + ext);
+    cantPlay(!playable);
+    if (playable) audio.src = which === 'ref' ? refUrl : fileUrl(item);
+    else stopAudio();
+  }
+  function stopAudio() {
+    audio.pause();
+    audio.removeAttribute('src');
+    audio.load();
+    showPlaying(false);
+  }
+  // Must run inside the tap itself: iOS refuses play() started any other way.
+  function play() {
+    const src = audio.src;
+    audio.play().catch(err => {
+      if (audio.src !== src) return;   // the card changed while it was loading
+      showPlaying(false);
+      if (err.name === 'NotSupportedError') cantPlay(true);
+    });
+  }
+  audio.addEventListener('play', () => showPlaying(true));
+  audio.addEventListener('pause', () => showPlaying(false));
+  audio.addEventListener('ended', () => showPlaying(false));
+  audio.addEventListener('error', () => { if (audio.getAttribute('src')) { showPlaying(false); cantPlay(true); } });
+  audio.addEventListener('loadedmetadata', () => {
+    // Skip the intro; a wrong song is easier to spot in the middle.
+    if (source === 'file' && isFinite(audio.duration) && audio.duration > 60) audio.currentTime = 30;
+  });
+  audio.addEventListener('timeupdate', () => {
+    if (isFinite(audio.duration) && audio.duration) $('bar').style.width = (100 * audio.currentTime / audio.duration) + '%';
+  });
+
+  // The same catalog lookup the song page does, so no backend of its own.
+  function findReference(item) {
+    if (!item.artist || !item.title) return Promise.resolve('');
+    const norm = s => (s || '').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+    const bare = s => norm((s || '').replace(/\(.*?\)|\[.*?\]/g, ''));
+    return fetch('/api/search?type=track&q=' + encodeURIComponent(item.artist + ' ' + item.title))
+      .then(r => r.json()).then(found => {
+        const mine = found.filter(f => norm(f.artist) === norm(item.artist));
+        // A wrong reference would mislead, so no loose matching.
+        const hit = mine.find(f => norm(f.title) === norm(item.title))
+                 || mine.find(f => bare(f.title) && bare(f.title) === bare(item.title));
+        return hit ? fetch('/api/track/' + hit.id).then(r => r.json()).then(d => d.preview || '') : '';
+      }).catch(() => '');
+  }
+
+  function verdict(item) {
+    if (item.flagged) return 'You flagged this';
+    if (!item.heard_title) return 'Fingerprint says: not this song';
+    return 'Fingerprint says: “' + item.heard_title + '”' +
+      (item.heard_artist ? ' by ' + item.heard_artist : '') +
+      (item.score > 0 ? ' (' + Math.floor(item.score * 100) + '%)' : '');
+  }
+
+  function resetCard() {
+    card.style.transition = card.style.transform = card.style.opacity = '';
+    card.querySelectorAll('.tri-label').forEach(l => l.style.opacity = '');
+  }
+
+  function render() {
+    const done = i >= deck.length;
+    resetCard();
+    card.hidden = $('foot').hidden = done;
+    $('done').hidden = !done;
+    if (done) {
+      stopAudio();
+      $('count').textContent = '';
+      $('summary').textContent = `${kept} kept, ${replaced} being replaced` + (skipped ? `, ${skipped} skipped` : '');
+      $('finish').focus();
+      return;
+    }
+    const item = deck[i], at = i;
+    $('count').textContent = `${i + 1} of ${deck.length}`;
+    $('art').style.cssText = window.artStyle(item.album || item.artist);
+    $('title').textContent = item.title || '—';
+    $('sub').textContent = [item.artist, item.album].filter(Boolean).join(' · ');
+    $('verdict').textContent = verdict(item);
+    $('switch').hidden = true;
+    refUrl = '';
+    load('file');
+    if (!refs.has(at)) refs.set(at, findReference(item));
+    refs.get(at).then(url => {
+      if (i !== at || !url) return;
+      refUrl = url;
+      $('switch').hidden = false;
+    });
+    $('card').parentElement.scrollTop = 0;
+    // A double tap must not decide the next card as well.
+    lockUntil = Date.now() + 400;
+  }
+
+  function next() { i++; render(); }
+
+  // dir: -1 flings left (replace), 1 flings right (keep).
+  function fling(dir) {
+    if (still.matches) { next(); busy = false; setButtons(false); return; }
+    card.style.transition = 'transform .2s ease-in, opacity .2s ease-in';
+    card.style.transform = `translateX(${dir * 110}%) rotate(${dir * 8}deg)`;
+    card.style.opacity = '0';
+    setTimeout(() => { next(); busy = false; setButtons(false); }, 200);
+  }
+
+  function decide(keep) {
+    if (busy || i >= deck.length || Date.now() < lockUntil) { resetCard(); return; }
+    busy = true;
+    setButtons(true);
+    audio.pause();
+    const item = deck[i];
+    const body = keep ? {path: item.path, ok: true}
+      : {artist: item.artist, album: item.album, title: item.title, old_path: item.path};
+    fetch(keep ? '/api/library/mark-ok' : '/api/library/redownload', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
+    }).then(r => r.json().then(d => {
+      if (!r.ok || !d.ok) throw new Error(d.error || d.message || '');
+    })).then(() => {
+      if (keep) kept++; else replaced++;
+      if (overlay.hidden) { location.reload(); return; }   // closed while saving
+      fling(keep ? 1 : -1);
+    }).catch(err => {
+      busy = false;
+      setButtons(false);
+      card.style.transition = 'transform .2s';
+      card.style.transform = '';
+      card.querySelectorAll('.tri-label').forEach(l => l.style.opacity = '');
+      // fetch and JSON failures carry browser jargon; the server's words don't.
+      const why = err.name === 'Error' && err.message ? err.message : 'check your connection';
+      showToast('Couldn’t save — ' + why, 3500);
+    });
+  }
+
+  // ── Swipe ──
+  card.addEventListener('pointerdown', e => {
+    if (!e.isPrimary || e.button !== 0 || busy || still.matches || e.target.closest('button')) return;
+    drag = {id: e.pointerId, x: e.clientX, y: e.clientY, dx: 0, on: false};
+  });
+  card.addEventListener('pointermove', e => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (!drag.on) {
+      if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+      if (Math.abs(dy) >= Math.abs(dx)) { drag = null; return; }   // a scroll, not a swipe
+      drag.on = true;
+      card.setPointerCapture(e.pointerId);
+      card.style.transition = 'none';
+    }
+    drag.dx = dx;
+    card.style.transform = `translateX(${dx}px) rotate(${dx / 30}deg)`;
+    card.querySelector('.tri-label.keep').style.opacity = Math.max(0, Math.min(1, dx / 80));
+    card.querySelector('.tri-label.replace').style.opacity = Math.max(0, Math.min(1, -dx / 80));
+  });
+  function release(e) {
+    if (!drag || e.pointerId !== drag.id) return;
+    const {on, dx} = drag;
+    drag = null;
+    if (!on) return;
+    if (e.type === 'pointerup' && Math.abs(dx) >= 80) { decide(dx > 0); return; }
+    card.style.transition = 'transform .2s';
+    card.style.transform = '';
+    card.querySelectorAll('.tri-label').forEach(l => l.style.opacity = '');
+  }
+  card.addEventListener('pointerup', release);
+  card.addEventListener('pointercancel', release);
+
+  // ── Open / close ──
+  function close() {
+    stopAudio();
+    overlay.hidden = true;
+    document.body.classList.remove('tri-open');
+    behind.forEach(el => el.inert = false);
+    // The lists behind are stale once anything was decided.
+    if (kept || replaced) location.reload();
+    else document.getElementById('tri-start').focus();
+  }
+  document.getElementById('tri-start').addEventListener('click', () => {
+    overlay.hidden = false;
+    document.body.classList.add('tri-open');
+    behind.forEach(el => el.inert = true);
+    if (!busy) render();
+    $('close').focus({preventScroll: true});
+  });
+  $('close').addEventListener('click', close);
+  $('finish').addEventListener('click', () => { stopAudio(); location.reload(); });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && !overlay.hidden) close(); });
+  $('play').addEventListener('click', () => { if (audio.paused) play(); else audio.pause(); });
+  $('switch').addEventListener('click', e => {
+    const b = e.target.closest('button');
+    if (!b || b.dataset.src === source) return;
+    const wasPlaying = !audio.paused;
+    load(b.dataset.src);
+    if (wasPlaying && !$('play').disabled) play();
+  });
+  $('keep').addEventListener('click', () => decide(true));
+  $('replace').addEventListener('click', () => decide(false));
+  $('skip').addEventListener('click', () => {
+    if (busy || Date.now() < lockUntil) return;
+    skipped++;
+    next();
+  });
+})();
+</script>
+{% endif %}
 
 {% endblock %}
