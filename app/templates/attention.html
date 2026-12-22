@@ -19,7 +19,7 @@
 <div class="att-section">
   <div class="att-head">
     <span class="att-title">{{ ic.icon('search', 15) }} Needs a custom search <span class="att-count">{{ needs|length }}</span></span>
-    <button class="ms-btn" onclick="aiSuggestAll(this)">{{ ic.icon('sparkle', 14) }} Suggest all</button>
+    <button class="ms-btn ghost" onclick="aiSuggestAll(this)">{{ ic.icon('sparkle', 14) }} Suggest all</button>
   </div>
   <p class="att-hint">Automatic searches found nothing. Edit the query and retry, or let AI suggest alternatives.</p>
   {% for t in needs %}
@@ -33,9 +33,9 @@
       <input class="ms-input" type="text" value="{{ (t.artist ~ ' ' ~ t.title) | trim }}"
         placeholder="Search query…" onkeydown="if(event.key==='Enter')nsSearch(this,{{ t.id }})">
       <button class="ms-btn" onclick="nsSearch(this.previousElementSibling,{{ t.id }})">Search</button>
-      <button class="ms-btn ns-ai" onclick="aiSuggest(this,{{ t.id }})">{{ ic.icon('sparkle', 14) }} AI</button>
+      <button class="ms-btn ghost ns-ai" onclick="aiSuggest(this,{{ t.id }})">{{ ic.icon('sparkle', 14) }} AI</button>
       {% if t.slskd_tried_users %}
-      <button class="ms-btn" onclick="nsStartOver(this,{{ t.id }})"
+      <button class="ms-btn ghost" onclick="nsStartOver(this,{{ t.id }})"
         title="Allow the {{ t.slskd_tried_users.split(',') | length }} already-tried peer(s) again">
         {{ ic.icon('refresh', 14) }} Start over</button>
       {% endif %}
@@ -49,7 +49,7 @@
 {% if flagged %}
 <div class="att-section">
   <div class="att-head">
-    <span class="att-title">⚑ Flagged as bad <span class="att-count">{{ flagged|length }}</span></span>
+    <span class="att-title">{{ ic.icon('flag', 15) }} Flagged as bad <span class="att-count">{{ flagged|length }}</span></span>
   </div>
   <p class="att-hint">Wrong grabs you flagged. Re-download replaces the file; unflag if it's actually fine.</p>
   {% for t in flagged %}
@@ -61,8 +61,8 @@
     <div class="missing-search">
       <input class="ms-input" type="text" value="{{ ((t.artist or '') ~ ' ' ~ (t.title or '')) | trim }}"
         placeholder="Search query…">
-      <button class="ms-btn" onclick="attRedl(this)">↺ Re-download</button>
-      <button class="ms-btn" onclick="attUnflag(this)">Unflag</button>
+      <button class="ms-btn" onclick="attRedl(this)">{{ ic.icon('refresh', 14) }} Re-download</button>
+      <button class="ms-btn ghost" onclick="attUnflag(this)">Unflag</button>
     </div>
   </div>
   {% endfor %}
@@ -87,13 +87,13 @@
       {% if t.acoustid_title %}
       <div class="missing-sub" style="color:var(--err)">Sounds like “{{ t.acoustid_title }}”{% if t.acoustid_artist %} by {{ t.acoustid_artist }}{% endif %}</div>
       {% endif %}
-      <a class="missing-sub" style="color:var(--accent)" href="/library?path={{ t.path | urlencode }}">Open in Library — identify or rename ›</a>
+      <a class="missing-sub att-lib-link" href="/library?path={{ t.path | urlencode }}">Open in Library — identify or rename</a>
     </div>
     <div class="missing-search">
       <input class="ms-input" type="text" value="{{ ((t.artist or '') ~ ' ' ~ (t.title or '')) | trim }}"
         placeholder="Search query…">
-      <button class="ms-btn" onclick="attRedl(this)">↺ Re-download</button>
-      <button class="ms-btn" onclick="attFlag(this)">⚑ Flag bad</button>
+      <button class="ms-btn" onclick="attRedl(this)">{{ ic.icon('refresh', 14) }} Re-download</button>
+      <button class="ms-btn ghost" onclick="attFlag(this)">{{ ic.icon('flag', 14) }} Flag bad</button>
     </div>
   </div>
   {% endfor %}
@@ -109,10 +109,21 @@
 .att-count { display:inline-block; background:var(--surface2); border:1px solid var(--border);
   border-radius:var(--radius-pill); font-size:0.75rem; padding:.05rem .5rem; margin-left:.25rem;
   color:var(--text-muted); }
-.att-hint { font-size:0.75rem; color:var(--text-faint); margin:0 0 .55rem; }
-.att-row { background:var(--surface); border:1px solid var(--border);
+.att-hint { font-size:0.75rem; color:var(--text-muted); margin:0 0 .55rem; }
+.att-row.missing-row { background:var(--surface); border:1px solid var(--border);
   border-radius:var(--radius-sm); padding:.55rem .7rem; margin-bottom:.45rem; }
+.att-lib-link { display:inline-flex; align-items:center; color:var(--accent); }
 .att-row.done { opacity:.45; }
+.att-head .ms-btn { margin-left:auto; }
+@media (min-width:920px) {
+  .att-row { align-items:center; }
+  .att-row .ms-input { width:300px; }
+}
+/* Input on its own line, then the buttons share the row under it. */
+@media (max-width:919px) {
+  .att-row .ms-btn { flex:1; }
+  .att-lib-link { min-height:44px; margin-bottom:-6px; }
+}
 </style>
 
 <script>
@@ -160,7 +171,7 @@ function nsStartOver(btn, trackId) {
 function attRedl(btn) {
   const m = _rowMeta(btn);
   if (!m.artist || !m.title) { btn.textContent = '✗ no metadata'; return; }
-  btn.disabled = true; const orig = btn.textContent; btn.textContent = '…';
+  btn.disabled = true; const orig = btn.innerHTML; btn.textContent = '…';
   fetch('/api/library/redownload', {
     method:'POST', headers:{'Content-Type':'application/json'},
     body: JSON.stringify({artist:m.artist, album:m.album, title:m.title,
@@ -168,7 +179,7 @@ function attRedl(btn) {
   }).then(r=>r.json()).then(d => {
     btn.textContent = d.ok ? '✓ Queued' : '✗ ' + (d.error || 'Failed');
     if (d.ok) m.row.classList.add('done'); else btn.disabled = false;
-  }).catch(() => { btn.disabled = false; btn.textContent = orig; });
+  }).catch(() => { btn.disabled = false; btn.innerHTML = orig; });
 }
 
 function attUnflag(btn) {
@@ -183,15 +194,15 @@ function attUnflag(btn) {
 }
 
 function attFlag(btn) {
-  const m = _rowMeta(btn);
+  const m = _rowMeta(btn), orig = btn.innerHTML;
   btn.disabled = true; btn.textContent = '…';
   fetch('/api/library/flag-bad', {
     method:'POST', headers:{'Content-Type':'application/json'},
     body: JSON.stringify({path:m.path, artist:m.artist, title:m.title, flagged:true}),
   }).then(r=>r.json()).then(d => {
-    btn.textContent = d.ok ? '⚑ Flagged' : '⚑ Flag bad';
-    if (!d.ok) btn.disabled = false;
-  }).catch(() => { btn.disabled = false; btn.textContent = '⚑ Flag bad'; });
+    if (d.ok) btn.textContent = 'Flagged';
+    else { btn.innerHTML = orig; btn.disabled = false; }
+  }).catch(() => { btn.disabled = false; btn.innerHTML = orig; });
 }
 
 function esc(s){ return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }

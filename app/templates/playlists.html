@@ -3,7 +3,7 @@
 
 <div class="page-head">
   <h1 class="page-title">Playlists</h1>
-  <p class="page-sub">Imported playlists mirrored as .m3u files for Navidrome.</p>
+  <p class="page-sub pl-page-sub">Imported playlists mirrored as .m3u files for Navidrome.</p>
 </div>
 
 {% if not jobs %}
@@ -22,58 +22,64 @@
 {% set have = job.m3u_have if job.m3u_have is not none else (job.done or 0) %}
 {% set total = job.m3u_total if job.m3u_total is not none else (job.total or 0) %}
 {% set pct = (have / total * 100) | int if total else 0 %}
-{% set src_class = 'src-spotify' if job.source == 'Spotify' else ('src-apple' if job.source == 'Apple' else ('src-tidal' if job.source == 'TIDAL' else 'src-other')) %}
+{% set complete = total and have >= total %}
+{% set source = {'spotify': 'Spotify', 'apple': 'Apple Music', 'tidal': 'TIDAL', 'deezer': 'Deezer'}.get(job.source, job.source) %}
 <div class="pl-card {% if job.needs_fix %}expandable{% endif %}" id="plcard-{{ job.id }}">
   <div class="pl-header" onclick="togglePl({{ job.id }}, {{ 'true' if job.needs_fix else 'false' }})">
-    <span class="pl-chevron" {% if not job.needs_fix %}style="visibility:hidden"{% endif %}>›</span>
+    {% if job.needs_fix %}<span class="pl-chevron">{{ ic.icon('chevron-right', 16) }}</span>{% endif %}
     <div class="pl-title">
       <div class="pl-name" title="{{ job.playlist_name or job.source_url }}">
         {{ job.playlist_name or (job.source_url | truncate(60)) }}
       </div>
-      <div class="pl-sub">
-        {{ job.source }} · {{ job.source_type }} · {{ job.created_at[:10] if job.created_at else '—' }}
-        {% if job.last_synced_at %}
-        · synced <span class="sync-ago" data-ts="{{ job.last_synced_at }}">{{ job.last_synced_at }}</span>{% if job.last_sync_new %} · <span style="color:var(--ok)">{{ job.last_sync_new }} new</span>{% endif %}
-        {% endif %}
+      <div class="pl-sub{{ ' pl-synced' if job.last_synced_at }}">
+        {{ source }}{% if job.source_type != 'playlist' %} {{ job.source_type }}{% endif %}{% if total and not complete %} · {{ total }} song{{ '' if total == 1 else 's' }}{% endif %}
+        {%- if job.created_at %}<span class="pl-added"> · added <span class="pl-date" data-ts="{{ job.created_at }}">{{ job.created_at[:10] }}</span></span>{% endif %}
+        {%- if job.last_synced_at %} · synced <span class="sync-ago" data-ts="{{ job.last_synced_at }}">{{ job.last_synced_at }}</span>{% if job.last_sync_new %} · <span style="color:var(--ok)">{{ job.last_sync_new }} new</span>{% endif %}{% endif %}
       </div>
     </div>
-    <span class="pl-source-badge {{ src_class }}">{{ job.source }}</span>
+    {% if complete %}
+    <span class="pl-complete" title="Every song is in your library">{{ ic.icon('check', 15) }} {{ total }} song{{ '' if total == 1 else 's' }}</span>
+    {% elif total %}
     <div class="pl-progress">
       <div class="pl-bar-wrap"><div class="pl-bar" style="width:{{ pct }}%"></div></div>
       <span class="pl-counts" title="Tracks from this playlist present in your library">{{ have }}/{{ total }}</span>
     </div>
+    {% endif %}
     {% if job.needs_fix %}
     <span class="pl-fix-badge">{{ job.needs_fix }} fix</span>
     {% endif %}
-    {% if job.source_url %}
-    <a class="pl-link" href="{{ job.source_url }}" target="_blank" rel="noopener" onclick="event.stopPropagation()" title="Open original">↗</a>
-    {% endif %}
   </div>
   <div class="pl-actions-row">
-    <a class="pl-regen-btn" href="/library?playlist={{ job.id }}&name={{ (job.playlist_name or job.source_url or '') | urlencode }}"
-       title="This playlist's songs in your Library">♫ Songs</a>
     {% if job.playlist_name and job.source_url %}
-    <button class="pl-regen-btn" style="color:var(--ok);border-color:rgba(80,200,120,0.35)"
-      onclick="syncNow({{ job.id }},this)" title="Re-check source, queue new songs, refresh M3U + Navidrome">⟳ Sync</button>
+    <button class="pl-regen-btn pl-sync"
+      onclick="syncNow({{ job.id }},this)" title="Re-check source, queue new songs, refresh M3U + Navidrome">{{ ic.icon('refresh', 14) }} Sync</button>
+    {% elif not job.playlist_name %}
+    <button class="pl-regen-btn pl-name-cta" data-name="" onclick="renamePl({{ job.id }},this)"
+      title="Name this playlist to enable M3U + Navidrome sync">{{ ic.icon('edit', 14) }} Name this playlist</button>
     {% endif %}
-    {% if job.playlist_name %}
-    <button class="pl-regen-btn" data-name="{{ job.playlist_name|e }}" onclick="regenM3u({{ job.id }},this.dataset.name,this)" title="Rebuild M3U">♻ M3U</button>
-    {% endif %}
-    <button class="pl-regen-btn{% if not job.playlist_name %} pl-name-cta{% endif %}"
-      data-name="{{ job.playlist_name|e }}"
-      onclick="renamePl({{ job.id }},this)"
-      title="{{ 'Rename this playlist' if job.playlist_name else 'Name this playlist to enable M3U + Navidrome sync' }}">
-      ✎ {{ 'Rename' if job.playlist_name else 'Add name' }}</button>
-    <span class="pl-regen-result" id="regen-{{ job.id }}"></span>
-    {% if job.needs_fix %}
-    <button class="pl-regen-btn" style="color:#5a9aee;border-color:rgba(90,154,238,0.3)"
-      onclick="retryAllMissing({{ job.id }},this)" title="Queue all missing for re-search">↻ All</button>
-    {% endif %}
-    {% if job.source_url %}
-    <button class="pl-regen-btn" onclick="checkFresh({{ job.id }},this)" title="Check source playlist for new tracks">⟳ New?</button>
-    {% endif %}
+    <a class="pl-regen-btn" href="/library?playlist={{ job.id }}&name={{ (job.playlist_name or job.source_url or '') | urlencode }}"
+       title="This playlist's songs in your Library">{{ ic.icon('music', 14) }} Songs</a>
+    <span class="pl-regen-result" id="regen-{{ job.id }}" role="status"></span>
+    <details class="menu">
+      <summary class="pl-regen-btn" aria-label="More actions" title="More actions">{{ ic.icon('more', 18) }}</summary>
+      <div class="menu-pop">
+        {% if job.source_url %}
+        <button class="menu-item" onclick="checkFresh({{ job.id }},this)">{{ ic.icon('search', 16) }} Check for new songs</button>
+        {% endif %}
+        {% if job.needs_fix %}
+        <button class="menu-item" onclick="retryAllMissing({{ job.id }},this)">{{ ic.icon('refresh', 16) }} Retry all missing songs</button>
+        {% endif %}
+        {% if job.playlist_name %}
+        <button class="menu-item" data-name="{{ job.playlist_name|e }}" onclick="regenM3u({{ job.id }},this.dataset.name,this)">{{ ic.icon('list', 16) }} Rebuild M3U</button>
+        <button class="menu-item" data-name="{{ job.playlist_name|e }}" onclick="renamePl({{ job.id }},this)">{{ ic.icon('edit', 16) }} Rename</button>
+        {% endif %}
+        {% if job.source_url %}
+        <a class="menu-item" href="{{ job.source_url }}" target="_blank" rel="noopener">{{ ic.icon('external', 16) }} Open original</a>
+        {% endif %}
+      </div>
+    </details>
   </div>
-  <div class="pl-new-tracks" id="new-tracks-{{ job.id }}" style="display:none;border-top:1px solid var(--border);padding:.5rem .85rem"></div>
+  <div class="pl-new-tracks" id="new-tracks-{{ job.id }}" style="display:none"></div>
   {% if job.needs_fix and missing.get(job.id) %}
   <div class="pl-missing" id="plmissing-{{ job.id }}">
     {% for t in missing[job.id] %}
@@ -89,7 +95,7 @@
           placeholder="Search query…"
           onkeydown="if(event.key==='Enter')plSearch(this,{{ t.id }})">
         <button class="ms-btn" onclick="plSearch(this.previousElementSibling,{{ t.id }})">Search</button>
-        <button class="ms-btn" onclick="aiSuggestPl(this,{{ t.id }})">{{ ic.icon('sparkle', 14) }} AI</button>
+        <button class="ms-btn ghost" onclick="aiSuggestPl(this,{{ t.id }})">{{ ic.icon('sparkle', 14) }} AI</button>
         <div class="ai-chips" id="ai-chips-{{ t.id }}"></div>
       </div>
     </div>
@@ -119,6 +125,18 @@ function timeAgo(utcStr) {
 document.querySelectorAll('.sync-ago').forEach(el => {
   if (el.dataset.ts) el.textContent = timeAgo(el.dataset.ts);
 });
+document.querySelectorAll('.pl-date').forEach(el => {
+  const d = new Date(el.dataset.ts.replace(' ', 'T') + 'Z');
+  if (!isNaN(d)) el.textContent = d.toLocaleDateString('en-US', {month: 'short', day: 'numeric', year: 'numeric'});
+});
+
+// Most actions live in a menu that closes on tap, so their progress and
+// outcome are reported on the card itself.
+function plResult(jobId, msg, color) {
+  const el = document.getElementById('regen-' + jobId);
+  el.textContent = msg;
+  el.style.color = color ? `var(--${color})` : '';
+}
 
 function renamePl(jobId, btn) {
   const current = btn.dataset.name || '';
@@ -126,10 +144,10 @@ function renamePl(jobId, btn) {
   if (name === null) return;              // cancelled
   const trimmed = name.trim();
   if (!trimmed || trimmed === current) return;
-  const result = document.getElementById('regen-' + jobId);
+  const orig = btn.innerHTML;
   btn.disabled = true;
-  const orig = btn.textContent;
   btn.textContent = '…';
+  plResult(jobId, 'Renaming…');
   fetch(`/api/playlists/${jobId}/rename`, {
     method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({name: trimmed}),
@@ -140,110 +158,90 @@ function renamePl(jobId, btn) {
       return;
     }
     btn.disabled = false;
-    btn.textContent = orig;
-    if (result) { result.textContent = '✗ ' + (d.error || 'Rename failed'); result.style.color = 'var(--err)'; }
+    btn.innerHTML = orig;
+    plResult(jobId, '✗ ' + (d.error || 'Rename failed'), 'err');
   }).catch(() => {
     btn.disabled = false;
-    btn.textContent = orig;
-    if (result) { result.textContent = '✗ Network error'; result.style.color = 'var(--err)'; }
+    btn.innerHTML = orig;
+    plResult(jobId, '✗ Network error', 'err');
   });
 }
 
 function syncNow(jobId, btn) {
+  const orig = btn.innerHTML;
   btn.disabled = true;
-  const orig = btn.textContent;
-  btn.textContent = '…';
-  const result = document.getElementById('regen-' + jobId);
+  btn.textContent = 'Syncing…';
+  plResult(jobId, '');
   fetch(`/api/playlists/${jobId}/sync`, { method: 'POST' })
     .then(r => r.json())
     .then(d => {
-      btn.disabled = false;
-      btn.textContent = orig;
-      if (result) {
-        if (!d.ok)            { result.textContent = '✗ ' + (d.error || 'Sync failed'); result.style.color = 'var(--err)'; }
-        else if (d.skipped)   { result.textContent = '⚠ ' + d.skipped; result.style.color = 'var(--warn)'; }
-        else if (d.new > 0)   { result.textContent = `✓ ${d.new} new song${d.new!==1?'s':''} queued`; result.style.color = 'var(--ok)'; }
-        else                  { result.textContent = `✓ up to date (${d.total} tracks)`; result.style.color = 'var(--ok)'; }
-      }
+      if (!d.ok)            plResult(jobId, '✗ ' + (d.error || 'Sync failed'), 'err');
+      else if (d.skipped)   plResult(jobId, d.skipped, 'warn');
+      else if (d.new > 0)   plResult(jobId, `✓ ${d.new} new song${d.new!==1?'s':''} queued`, 'ok');
+      else                  plResult(jobId, `✓ Up to date (${d.total} tracks)`, 'ok');
     })
-    .catch(() => { btn.disabled = false; btn.textContent = orig;
-      if (result) { result.textContent = '✗ Network error'; result.style.color = 'var(--err)'; } });
+    .catch(() => plResult(jobId, '✗ Network error', 'err'))
+    .finally(() => { btn.disabled = false; btn.innerHTML = orig; });
 }
 
 function regenM3u(jobId, name, btn) {
   btn.disabled = true;
-  btn.textContent = '…';
-  const result = document.getElementById('regen-' + jobId);
-  result.textContent = '';
+  plResult(jobId, 'Rebuilding M3U…');
   fetch(`/api/playlists/${jobId}/regenerate`, {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({name}),
-  }).then(r => r.json()).then(d => {
-    btn.disabled = false;
-    btn.textContent = '♻ M3U';
-    result.textContent = d.ok ? `✓ ${d.count} tracks` : `✗ ${d.error}`;
-    result.style.color = d.ok ? 'var(--ok)' : 'var(--err)';
-  }).catch(() => {
-    btn.disabled = false;
-    btn.textContent = '♻ M3U';
-    result.textContent = '✗ Error';
-    result.style.color = 'var(--err)';
-  });
+  }).then(r => r.json())
+    .then(d => d.ok ? plResult(jobId, `✓ M3U rebuilt with ${d.count} tracks`, 'ok') : plResult(jobId, `✗ ${d.error}`, 'err'))
+    .catch(() => plResult(jobId, '✗ Network error', 'err'))
+    .finally(() => { btn.disabled = false; });
 }
 
 function retryAllMissing(jobId, btn) {
   btn.disabled = true;
-  btn.textContent = '…';
+  plResult(jobId, 'Queueing missing songs…');
   fetch(`/api/playlists/${jobId}/retry-missing`, { method: 'POST' })
     .then(r => r.json())
     .then(d => {
-      if (d.ok) {
-        btn.textContent = `↻ ${d.queued} queued`;
-        btn.style.color = 'var(--ok)';
-      } else {
-        btn.textContent = '↻ All';
-        btn.disabled = false;
-      }
+      if (d.ok) { plResult(jobId, `✓ ${d.queued} queued for another search`, 'ok'); return; }
+      plResult(jobId, '✗ ' + (d.error || 'Could not queue'), 'err');
+      btn.disabled = false;
     })
-    .catch(() => { btn.textContent = '↻ All'; btn.disabled = false; });
+    .catch(() => { plResult(jobId, '✗ Network error', 'err'); btn.disabled = false; });
 }
 
 function checkFresh(jobId, btn) {
   btn.disabled = true;
-  btn.textContent = '…';
+  plResult(jobId, 'Checking for new songs…');
   const panel = document.getElementById('new-tracks-' + jobId);
+  panel.style.display = 'none';
   fetch(`/api/playlists/${jobId}/diff`)
     .then(r => r.json())
     .then(d => {
-      btn.textContent = '⟳ New?';
-      btn.disabled = false;
-      if (!d.ok) { panel.style.display=''; panel.innerHTML=`<span style="color:var(--err);font-size:.75rem">✗ ${esc(d.error)}</span>`; return; }
-      if (d.new_tracks.length === 0) {
-        panel.style.display='';
-        panel.innerHTML=`<span style="color:var(--text-muted);font-size:.75rem">✓ Up to date (${d.total_source} tracks in source)</span>`;
-        return;
-      }
+      if (!d.ok) { plResult(jobId, '✗ ' + d.error, 'err'); return; }
+      if (d.new_tracks.length === 0) { plResult(jobId, `✓ Up to date (${d.total_source} tracks in source)`, 'ok'); return; }
+      plResult(jobId, '');
       panel._newTracks = d.new_tracks;
       const rows = d.new_tracks.map((t, i) => `
-        <div style="display:flex;align-items:center;gap:.5rem;padding:.3rem 0;border-bottom:1px solid var(--border);font-size:.8rem">
-          <div style="flex:1;min-width:0">
-            <div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(t.title)}</div>
-            <div style="font-size:.75rem;color:var(--text-muted)">${esc(t.artist)}</div>
+        <div class="nt-row">
+          <div class="missing-info">
+            <div class="missing-title">${esc(t.title)}</div>
+            <div class="missing-sub">${esc(t.artist)}</div>
           </div>
-          <button class="pl-regen-btn nt-q" data-i="${i}" style="color:#5a9aee;border-color:rgba(90,154,238,0.3)">+ Queue</button>
+          <button class="pl-regen-btn nt-q" data-i="${i}">Queue</button>
         </div>`).join('');
       panel.style.display='';
       panel.innerHTML =
-        `<div style="display:flex;align-items:center;gap:.5rem;margin-bottom:.4rem">
-           <span style="font-size:.75rem;color:var(--text-muted)">${d.new_tracks.length} new track${d.new_tracks.length!==1?'s':''} in source playlist:</span>
-           <button class="pl-regen-btn nt-qall" style="margin-left:auto;color:#5a9aee;border-color:rgba(90,154,238,0.3)">+ Queue all</button>
+        `<div class="nt-head">
+           <span>${d.new_tracks.length} new song${d.new_tracks.length!==1?'s':''} in the source playlist</span>
+           <button class="pl-regen-btn nt-qall">Queue all</button>
          </div>${rows}`;
       panel.querySelectorAll('.nt-q').forEach(b =>
         b.addEventListener('click', () => queueOneNew(jobId, b)));
       panel.querySelector('.nt-qall').addEventListener('click', e => queueAllNew(jobId, e.currentTarget));
     })
-    .catch(() => { btn.textContent = '⟳ New?'; btn.disabled = false; });
+    .catch(() => plResult(jobId, '✗ Network error', 'err'))
+    .finally(() => { btn.disabled = false; });
 }
 
 function esc(s) { return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
@@ -297,7 +295,7 @@ function queueAllNew(jobId, btn) {
       btn.textContent = `✓ ${d.queued} queued`;
       btn.style.color = 'var(--ok)';
     })
-    .catch(() => { btn.textContent = '+ Queue all'; btn.disabled = false; });
+    .catch(() => { btn.textContent = 'Queue all'; btn.disabled = false; });
 }
 
 function aiSuggestPl(btn, trackId) {
