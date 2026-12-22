@@ -300,6 +300,7 @@
 .lf-chips { display:flex; gap:.35rem; flex-wrap:wrap; }
 .lf-chips .af-chip { font-size:.75rem; padding:5px 11px; }
 .lf-verify { align-self:flex-start; font-size:.75rem; padding:.35rem .7rem; }
+@media (max-width:919px) { .lib-toolbar #lib-search, .lib-sort, .lib-filter-btn { min-height:44px; } }
 .lib-active { display:contents; }
 .lib-active .af-chip { font-size:.72rem; padding:4px 10px; }
 .lib-progress { margin-bottom:.6rem; }
@@ -312,7 +313,7 @@
   justify-content:center; color:var(--text-muted); }
 .lib-hero-art.round { border-radius:50%; }
 .lib-hero-art, .album-cover-wrap { position:relative; }
-.lib-hero-art .album-ph { height:auto; }
+.lib-hero-art .album-ph { width:100%; }
 .art-img { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; }
 .lib-hero-info { min-width:0; flex:1; }
 .lib-hero-kicker { font-size:.6875rem; font-weight:700; color:var(--text-faint);
@@ -339,7 +340,6 @@
 .shelf::-webkit-scrollbar { display:none; }
 .shelf-card { width:112px; flex-shrink:0; cursor:pointer; }
 .shelf-card .album-cover-wrap { border-radius:var(--radius-sm); position:relative; }
-.shelf-card .album-ph { color:var(--text-muted); }
 .shelf-title { font-size:.78rem; font-weight:600; margin-top:.35rem; white-space:nowrap;
   overflow:hidden; text-overflow:ellipsis; }
 .shelf-sub { font-size:.6875rem; color:var(--text-muted); white-space:nowrap;
@@ -351,8 +351,11 @@
 
 .recent-shelf { display:flex; gap:.6rem; overflow-x:auto; padding:.35rem 0 .6rem;
   -webkit-overflow-scrolling:touch; }
-.recent-card { width:96px; flex-shrink:0; cursor:pointer; }
-.recent-card .lib-cover, .recent-card .lib-cover-ph { border-radius:var(--radius-sm); }
+.recent-card { width:112px; flex-shrink:0; cursor:pointer; }
+@media (min-width:920px) { .recent-card { width:140px; } }
+/* Fill the card; coverHtml's inline size is only right for list rows. */
+.recent-card .lib-cover, .recent-card .lib-cover-ph { width:100% !important; height:auto !important;
+  aspect-ratio:1; border-radius:var(--radius-sm); }
 .rc-title { font-size:0.75rem; font-weight:600; margin-top:.3rem; white-space:nowrap;
   overflow:hidden; text-overflow:ellipsis; }
 .rc-sub { font-size:0.6875rem; color:var(--text-muted); white-space:nowrap;
@@ -630,17 +633,18 @@ function esc(s){ return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;')
 
 // ── Cover / ext ───────────────────────────────────────────────────────────
 function coverHtml(t, size=38) {
+  const art = artStyle(t.album || t.artist);
   if (t.cover_url)
     return `<img class="lib-cover" src="${esc(t.cover_url)}" width="${size}" height="${size}" alt="" loading="lazy"
               onerror="this.style.display='none';this.nextElementSibling.style.display='flex'">
-            <div class="lib-cover-ph" style="width:${size}px;height:${size}px;display:none">${window.icon('music', Math.round(size*0.45))}</div>`;
-  return `<div class="lib-cover-ph" style="width:${size}px;height:${size}px">${window.icon('music', Math.round(size*0.45))}</div>`;
+            <div class="lib-cover-ph" style="width:${size}px;height:${size}px;display:none;${art}">${window.icon('music', Math.round(size*0.45))}</div>`;
+  return `<div class="lib-cover-ph" style="width:${size}px;height:${size}px;${art}">${window.icon('music', Math.round(size*0.45))}</div>`;
 }
 function extClass(e){ return LOSSLESS_EXTS.has((e||'').toUpperCase()) ? 'lib-ext lossless' : 'lib-ext'; }
 // Placeholder underneath, image on top: a cover that 404s removes itself and
 // the placeholder shows through.
-function artHtml(url, iconName, size) {
-  return `<div class="album-ph">${window.icon(iconName, size)}</div>`
+function artHtml(url, iconName, size, seed) {
+  return `<div class="album-ph" style="${artStyle(seed)}">${window.icon(iconName, size)}</div>`
        + (url ? `<img class="art-img" src="${esc(url)}" alt="" loading="lazy" onerror="this.remove()">` : '');
 }
 function artistKey(t) { return t.artist || '(Unknown)'; }
@@ -718,20 +722,20 @@ function renderHome() {
     : '';
   const wrongHtml = wrong
     ? `<div class="coll-row" onclick="filters.aid='mismatch';syncChips();navTo('songs')">
-        <div class="coll-icon" style="color:var(--err)">✗</div>
+        <div class="coll-icon" style="color:var(--warn)">${window.icon('alert', 20)}</div>
         <span class="coll-label">Possibly wrong songs</span>
-        <span class="coll-count">${wrong}</span>
-        <span class="coll-chevron">›</span>
+        <span class="coll-count">${wrong} song${wrong===1?'':'s'}</span>
+        <span class="coll-chevron">${window.icon('chevron-right', 16)}</span>
       </div>` : '';
   document.getElementById('lib-content').innerHTML =
-    `<div class="coll-section-title">Collection</div>` +
+    `<div class="coll-section-title">Collection</div><div class="coll-list">` +
     icons.map(i => `
       <div class="coll-row" onclick="navTo('${i.v}')">
         <div class="coll-icon">${window.icon(i.icon, 20)}</div>
         <span class="coll-label">${i.label}</span>
         <span class="coll-count">${i.count}</span>
-        <span class="coll-chevron">›</span>
-      </div>`).join('') + wrongHtml + recentHtml;
+        <span class="coll-chevron">${window.icon('chevron-right', 16)}</span>
+      </div>`).join('') + wrongHtml + '</div>' + recentHtml;
 }
 
 // ── Grouping helpers ──────────────────────────────────────────────────────
@@ -776,7 +780,7 @@ function renderArtists() {
     const sub = `${albums} album${albums===1?'':'s'} · ${tracks.length} song${tracks.length===1?'':'s'}`;
     const cover = firstCover(tracks);
     return `<div class="artist-row" data-artist="${esc(a)}">
-      <div class="artist-avatar" style="overflow:hidden">${cover ? `<img src="${esc(cover)}" alt="" loading="lazy" style="width:100%;height:100%;object-fit:cover" onerror="this.remove()">` : window.icon('mic', 20)}</div>
+      <div class="artist-avatar" style="overflow:hidden;${artStyle(a)}">${cover ? `<img src="${esc(cover)}" alt="" loading="lazy" style="width:100%;height:100%;object-fit:cover" onerror="this.remove()">` : window.icon('mic', 20)}</div>
       <div class="artist-info" style="flex:1;min-width:0">
         <div class="artist-name">${esc(a)}</div>
         <div class="artist-sub">${sub}</div>
@@ -826,7 +830,7 @@ function renderArtistAlbums() {
 
   document.getElementById('lib-hero').innerHTML = `
     <div class="lib-hero">
-      <div class="lib-hero-art round">${artHtml(cover, 'mic', 36)}</div>
+      <div class="lib-hero-art round">${artHtml(cover, 'mic', 36, ctx.artist)}</div>
       <div class="lib-hero-info">
         <div class="lib-hero-kicker">Artist</div>
         <h1 class="lib-hero-title">${esc(ctx.artist)}</h1>
@@ -842,7 +846,7 @@ function renderArtistAlbums() {
   const shelf = albums.map(al => {
     const at = map[al];
     return `<div class="shelf-card" data-album="${esc(al)}">
-      <div class="album-cover-wrap">${artHtml(firstCover(at), 'disc', 26)}</div>
+      <div class="album-cover-wrap">${artHtml(firstCover(at), 'disc', 26, al)}</div>
       <div class="shelf-title">${esc(al)}</div>
       <div class="shelf-sub">${at.length} song${at.length===1?'':'s'} ${groupAidBadge(at)}</div>
     </div>`;
@@ -885,7 +889,7 @@ function renderAlbums() {
   groups = groups.slice(0, songsPage * PAGE_SIZE);
   const html = groups.map(g => `
     <div class="album-card-lib" data-artist="${esc(g.artist)}" data-album="${esc(g.album)}">
-      <div class="album-cover-wrap">${artHtml(firstCover(g.tracks), 'disc', 26)}</div>
+      <div class="album-cover-wrap">${artHtml(firstCover(g.tracks), 'disc', 26, g.album)}</div>
       <div class="album-card-title">${esc(g.album)}</div>
       <div class="album-card-sub"><span style="overflow:hidden;text-overflow:ellipsis">${esc(g.artist)}</span>${groupAidBadge(g.tracks)}</div>
     </div>`).join('');
@@ -905,7 +909,7 @@ function renderAlbumTracks() {
   const exts = [...new Set(all.map(t => t.ext).filter(Boolean))].join(' / ');
   document.getElementById('lib-hero').innerHTML = `
     <div class="lib-hero">
-      <div class="lib-hero-art">${artHtml(firstCover(all), 'disc', 36)}</div>
+      <div class="lib-hero-art">${artHtml(firstCover(all), 'disc', 36, ctx.album)}</div>
       <div class="lib-hero-info">
         <div class="lib-hero-kicker">Album</div>
         <h1 class="lib-hero-title">${esc(ctx.album)}</h1>

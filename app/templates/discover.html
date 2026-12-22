@@ -9,7 +9,7 @@
 <div class="shelf">
   <div class="shelf-hdr">
     <span class="shelf-hdr-title">Top Charts</span>
-    <span class="shelf-hdr-link" id="genre-toggle-btn" onclick="toggleGenres()">Genres ›</span>
+    <span class="shelf-hdr-link" id="genre-toggle-btn" onclick="toggleGenres()">Genres {{ ic.icon('chevron-right', 14) }}</span>
   </div>
   <div id="genre-toggle-wrap">
     <div class="shelf-scroll" id="genre-chips">
@@ -104,7 +104,7 @@ let _genresLoaded = false;
 function toggleGenres() {
   _genresOpen = !_genresOpen;
   document.getElementById('genre-toggle-wrap').classList.toggle('open', _genresOpen);
-  document.getElementById('genre-toggle-btn').textContent = _genresOpen ? 'Genres ↑' : 'Genres ›';
+  document.querySelector('#genre-toggle-btn .icon').style.transform = _genresOpen ? 'rotate(90deg)' : '';
   if (!_genresLoaded) loadGenres();
 }
 
@@ -140,9 +140,20 @@ function loadCharts(genreId) {
     .then(data => {
       const tracks = data.tracks || data;
       _cache.charts = tracks;
-      renderShelf(area, tracks);
+      if (tracks.length) { renderShelf(area, tracks); return; }
+      // The API answers with an empty list both when Deezer is unreachable and
+      // when it has nothing, so the wording can't claim one or the other.
+      if (genreId) shelfEmpty(area, 'No chart for this genre', "Deezer returned nothing. Try another genre, or try again.", () => loadCharts(genreId));
+      else shelfEmpty(area, "Charts aren't loading", "Deezer returned nothing. It may be unreachable right now.", () => loadCharts(genreId));
     })
-    .catch(() => { area.innerHTML = '<div class="disc-empty">Failed to load charts.</div>'; });
+    .catch(() => shelfEmpty(area, "Couldn't load charts", 'The app server didn’t respond.', () => loadCharts(genreId)));
+}
+
+function shelfEmpty(area, title, text, retry) {
+  area.innerHTML = `<div class="empty-state"><div class="empty-icon">${window.icon('disc', 40)}</div>
+    <h2 class="empty-title">${esc(title)}</h2><p>${esc(text)}</p>
+    <button class="empty-action quiet">${window.icon('refresh', 14)} Retry</button></div>`;
+  area.querySelector('button').addEventListener('click', retry);
 }
 
 // ── Apple Music (New Releases) ────────────────────────────────────────────

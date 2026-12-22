@@ -5,7 +5,7 @@
   <div class="search-inner">
     <input id="q" class="search-input" type="search"
       placeholder="Search for artist, album, or track…" autocomplete="off" autofocus>
-    <button class="search-clear" id="clear-btn" title="Clear">✕</button>
+    <button class="search-clear" id="clear-btn" title="Clear" aria-label="Clear search">{{ ic.icon('x', 16) }}</button>
   </div>
   <div class="tab-bar" id="tab-bar">
     <button class="tab active" data-tab="track">Tracks</button>
@@ -15,7 +15,7 @@
 </div>
 
 <!-- search history chips -->
-<div id="search-history" style="display:none;padding:.3rem 0 .1rem;display:flex;flex-wrap:wrap;gap:.3rem"></div>
+<div id="search-history" style="display:none"></div>
 
 <!-- breadcrumb shown when drilling into artist/album -->
 <div id="breadcrumb" class="breadcrumb hidden"></div>
@@ -23,7 +23,8 @@
 <div id="results-area">
   <div class="empty-state">
     <div class="empty-icon">{{ ic.icon('music', 40) }}</div>
-    <p>Search to discover music,<br>then download via Soulseek or TIDAL</p>
+    <h2 class="empty-title">Find something to download</h2>
+    <p>Search by artist, album or track, then get it from Soulseek or TIDAL.</p>
   </div>
 </div>
 
@@ -63,6 +64,7 @@
 const input = document.getElementById('q');
 const clearBtn = document.getElementById('clear-btn');
 const area = document.getElementById('results-area');
+const START_HTML = area.innerHTML;
 const breadcrumbEl = document.getElementById('breadcrumb');
 const tabBar = document.getElementById('tab-bar');
 
@@ -197,7 +199,7 @@ function reset() {
   sessionStorage.removeItem('ss_tab');
   navStack = [];
   renderBreadcrumb();
-  area.innerHTML = '<div class="empty-state"><div class="empty-icon">' + window.icon('music', 40) + '</div><p>Search to discover music</p></div>';
+  area.innerHTML = START_HTML;
 }
 
 let _searchSeq = 0;

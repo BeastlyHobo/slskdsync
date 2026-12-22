@@ -12,7 +12,7 @@
      friends). The status bar sits over a near-black top bar either way. #}
   <meta name="apple-mobile-web-app-status-bar-style" content="black">
   <meta name="apple-mobile-web-app-title" content="slskdsync">
-  <title>slskdsync</title>
+  <title>{% if title %}{{ title }} · {% endif %}slskdsync</title>
   <link rel="manifest" href="/manifest.json">
   <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}?v={{ asset_version }}">
   <script>
@@ -25,6 +25,22 @@
       ' stroke-linejoin="round" aria-hidden="true" focusable="false">' +
       (window.ICON_PATHS[name] || '') + '</svg>';
   };
+  // Stand-in artwork for missing covers: the seed (album or artist name) picks
+  // the hue, so the same album always gets the same colour. Digits only in the
+  // output, so it is safe inside a style="" attribute.
+  window.artStyle = function (seed) {
+    seed = String(seed || '');
+    var h = 0;
+    for (var i = 0; i < seed.length; i++) h = (h * 31 + seed.charCodeAt(i)) >>> 0;
+    h = (h % 1000) * 137 % 360;   // spread similar hashes around the wheel
+    return 'background:linear-gradient(140deg,oklch(0.46 0.09 ' + h + '),oklch(0.28 0.07 ' + ((h + 40) % 360) +
+      '));color:rgba(255,255,255,.85);';
+  };
+  document.addEventListener('DOMContentLoaded', function () {
+    document.querySelectorAll('[data-art]').forEach(function (el) {
+      el.style.cssText += window.artStyle(el.dataset.art);
+    });
+  });
   // Size the phone layout to what's really visible. innerHeight is the
   // visible height; CSS "100%" in an iOS home-screen app can be the whole
   // screen even though the page starts below the status bar. Not refitted
@@ -149,6 +165,48 @@ function showToast(msg, duration) {
   t.classList.add('show');
   setTimeout(() => t.classList.remove('show'), duration || 2500);
 }
+</script>
+
+<script>
+// Overflow menus: <details class="menu"><summary>…</summary><div class="menu-pop">
+//   <button class="menu-item">…</button></div></details>
+(function () {
+  const closeAll = except => document.querySelectorAll('details.menu[open]').forEach(m => {
+    if (m !== except) m.open = false;
+  });
+  // pointerdown, not click: iOS doesn't send clicks on plain page areas to document.
+  document.addEventListener('pointerdown', e => closeAll(e.target.closest('details.menu')));
+  document.addEventListener('click', e => { if (e.target.closest('.menu-item')) closeAll(); });
+  document.addEventListener('keydown', e => {
+    const open = e.key === 'Escape' && document.querySelector('details.menu[open]');
+    if (open) { open.open = false; open.querySelector('summary').focus(); }
+  });
+  // Open upwards when there's no room below (on phones the bottom nav is where
+  // .content-col ends). 'toggle' doesn't bubble, hence the capture listener.
+  document.addEventListener('toggle', e => {
+    const menu = e.target;
+    if (!menu.matches || !menu.matches('details.menu')) return;
+    menu.classList.remove('up');
+    if (!menu.open) return;
+    const nav = document.querySelector('.bottom-nav').getBoundingClientRect();
+    const floor = nav.height ? nav.top : window.innerHeight;
+    if (menu.querySelector('.menu-pop').getBoundingClientRect().bottom > floor - 8) menu.classList.add('up');
+  }, true);
+
+  // Sticky page headers are transparent at rest and frost over once content
+  // is scrolled under them.
+  const sticky = document.querySelector('.search-wrap, .set-nav');
+  if (sticky) {
+    const col = document.querySelector('.content-col');
+    const update = () => {
+      const pinned = parseFloat(getComputedStyle(sticky).top) || 0;
+      sticky.classList.toggle('stuck', (window.scrollY || col.scrollTop) > 0 &&
+        sticky.getBoundingClientRect().top <= pinned + 1);
+    };
+    window.addEventListener('scroll', update, { passive: true });
+    col.addEventListener('scroll', update, { passive: true });
+  }
+})();
 </script>
 
 <script>
