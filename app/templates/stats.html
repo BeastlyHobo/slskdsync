@@ -70,6 +70,8 @@
     {% for p in top_peers %}
     <div class="st-bar-row">
       <span class="st-bar-name" title="{{ p['peer'] }}">{{ p['peer'] }}</span>
+      {% if p['ok'] %}<span class="st-peer-ok">{{ p['ok'] }} ok</span>{% endif %}
+      {% if p['wrong'] %}<span class="st-peer-wrong">{{ p['wrong'] }} wrong</span>{% endif %}
       <div class="st-bar-track"><div class="st-bar" style="width:{{ (p['c'] / pmax * 100) | round | int }}%"></div></div>
       <span class="st-bar-val">{{ p['c'] }}</span>
     </div>
@@ -121,6 +123,8 @@
 /* Neutral: colour is kept for the AcoustID card, where it means something. */
 .st-bar { height:100%; background:color-mix(in oklab, var(--text-muted), transparent 25%); border-radius:var(--radius-pill); min-width:2px; }
 .st-bar-val { width:2.6rem; text-align:right; font-variant-numeric:tabular-nums; }
+.st-peer-ok, .st-peer-wrong { flex-shrink:0; font-size:.6875rem; font-weight:600; color:var(--ok); }
+.st-peer-wrong { color:var(--err); }
 .st-empty { font-size:0.75rem; color:var(--text-faint); }
 .st-foot { font-size:0.6875rem; color:var(--text-faint); margin-top:.5rem; }
 .st-recent-row { display:flex; align-items:center; gap:.6rem; padding:.25rem 0;

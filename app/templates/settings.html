@@ -68,6 +68,16 @@
       </div>
     </div>
     <div class="field">
+      <input type="hidden" name="self_heal" value="{{ '1' if settings.self_heal == '1' else '0' }}">
+      <button type="button" class="set-toggle" role="switch" onclick="toggleSetting(this)"
+        aria-checked="{{ 'true' if settings.self_heal == '1' else 'false' }}" aria-describedby="self-heal-hint">
+        Replace wrong songs automatically
+        <span class="switch" data-on="{{ '1' if settings.self_heal == '1' else '0' }}"><i></i></span>
+      </button>
+      <p class="hint" id="self-heal-hint">Once a day, re-downloads files the fingerprint says are the wrong song. The old file is kept
+        until a verified copy arrives. Needs an AcoustID key.</p>
+    </div>
+    <div class="field">
       <label>Library index</label>
       <div style="display:flex;align-items:center;gap:.75rem;flex-wrap:wrap">
         <span style="color:var(--text-muted);font-size:.82rem">
@@ -307,6 +317,13 @@ document.querySelector('.set-nav').addEventListener('click', e => {
     behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
   });
 });
+
+function toggleSetting(btn) {
+  const on = btn.getAttribute('aria-checked') !== 'true';
+  btn.setAttribute('aria-checked', on);
+  btn.querySelector('.switch').dataset.on = on ? '1' : '0';
+  btn.previousElementSibling.value = on ? '1' : '0';
+}
 
 function testConn(service, btn) {
   const result = document.getElementById('result-' + service);

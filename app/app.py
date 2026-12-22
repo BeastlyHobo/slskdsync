@@ -206,6 +206,15 @@ def init_db():
             title TEXT,
             flagged_at TEXT DEFAULT (datetime('now'))
         );
+        CREATE TABLE IF NOT EXISTS ok_flags (
+            path TEXT PRIMARY KEY,
+            marked_at TEXT DEFAULT (datetime('now'))
+        );
+        CREATE TABLE IF NOT EXISTS heal_attempts (
+            path TEXT PRIMARY KEY,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            last_at TEXT
+        );
         CREATE TABLE IF NOT EXISTS download_history (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             artist TEXT,
@@ -240,6 +249,9 @@ def init_db():
         ("acoustid_title", "TEXT DEFAULT NULL"),
         ("acoustid_artist", "TEXT DEFAULT NULL"),
         ("duration", "INTEGER DEFAULT 0"),   # seconds, from the source; 0 = unknown
+        # Self-heal: the new copy must fingerprint-verify before it may
+        # replace replace_path.
+        ("verify_replace", "INTEGER DEFAULT 0"),
     ]:
         if col not in existing_cols:
             cur.execute(f"ALTER TABLE tracks ADD COLUMN {col} {ddl}")
@@ -291,6 +303,8 @@ def init_db():
         "apple_private_key": "",
         "library_scan_interval": "24",
         "last_library_scan": "",
+        "self_heal": "0",
+        "last_self_heal": "",
         "listenbrainz_username": "",
         "ollama_url": "",
         "ollama_model": "gpt-oss:20b",
@@ -2053,7 +2067,16 @@ class Organizer:
             except Exception as ex:
                 logger.debug(f"[organizer] Could not remove skipped source file: {ex}")
             return True, str(dst)
-        shutil.copyfile(str(src), str(dst))
+        # Copy beside the target and swap it in: a copy that dies half-way (disk
+        # full, share dropped) must not leave a truncated file where a good
+        # one was.
+        tmp = dst.with_name(f".{dst.name}.part")
+        try:
+            shutil.copyfile(str(src), str(tmp))
+            os.replace(tmp, dst)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
         try:
             src.unlink()
         except Exception as ex:
@@ -2306,6 +2329,21 @@ def discover_download_for_track(track: sqlite3.Row,
 # Background worker
 # ---------------------------------------------------------------------------
 
+def _maybe_self_heal() -> None:
+    if get_setting("self_heal") != "1":
+        return
+    last = get_setting("last_self_heal") or ""
+    if last:
+        try:
+            if (datetime.utcnow() - datetime.fromisoformat(last)).total_seconds() < 24 * 3600:
+                return
+        except ValueError:
+            pass
+    # Stamp first, like the other daily steps, so a failure waits for tomorrow.
+    set_setting("last_self_heal", datetime.utcnow().isoformat(timespec="seconds"))
+    self_heal_run()
+
+
 def run_worker(stop_event: threading.Event):
     logger.info("Worker started")
     _scan_running = False
@@ -2403,7 +2441,8 @@ def run_worker(stop_event: threading.Event):
         # get_setting is enough -- killed the worker thread outright and
         # silently stopped all downloads until the process restarted. Separate
         # try blocks also stop one failing step from skipping the others.
-        for step in (_worker_tick, _maybe_scan, _maybe_sync_playlists, _maybe_backup):
+        for step in (_worker_tick, _maybe_scan, _maybe_sync_playlists, _maybe_backup,
+                     _maybe_self_heal):
             try:
                 step()
             except Exception as ex:
@@ -3088,7 +3127,8 @@ def _index_download(conn, track: sqlite3.Row, path: str, aid: tuple) -> None:
     score, aid_title, aid_artist = aid
     # Whatever was flagged or fingerprinted at this path before was another
     # file; the verdict that counts now is this download's.
-    conn.execute("DELETE FROM bad_flags WHERE path=?", (path,))
+    for table in ("bad_flags", "ok_flags", "heal_attempts"):
+        conn.execute(f"DELETE FROM {table} WHERE path=?", (path,))
     conn.execute("DELETE FROM library_index WHERE path=?", (path,))
     conn.execute(
         "INSERT INTO library_index(artist, title, album, source, path,"
@@ -3108,13 +3148,159 @@ def _cleanup_replaced_file(conn, track: sqlite3.Row, new_path: str) -> None:
         return
     try:
         p = Path(old)
-        if p.is_file():
+        # Same file under another spelling (a case-insensitive share): deleting
+        # "the old one" would delete the copy that just landed.
+        if p.is_file() and not p.samefile(new_path):
             p.unlink()
             logger.info(f"[organizer] Removed replaced file: {old}")
     except Exception as ex:
         logger.warning(f"[organizer] Could not remove replaced file {old}: {ex}")
-    conn.execute("DELETE FROM bad_flags WHERE path=?", (old,))
-    conn.execute("DELETE FROM library_index WHERE path=?", (old,))
+    for table in ("bad_flags", "ok_flags", "heal_attempts", "library_index"):
+        conn.execute(f"DELETE FROM {table} WHERE path=?", (old,))
+
+
+_peer_rep_cache: dict = {"at": 0.0, "rep": {}}
+_peer_rep_lock = threading.Lock()
+
+# Per peer: c = files that reached the library, ok = verified, wrong = turned
+# out to be another song. A bad flag is about the file at that path now, so it
+# counts against whoever sent the newest one, not everyone who ever did.
+# path='' is a copy self-heal rejected: it never reached the library.
+_PEER_COUNTS_SQL = """
+    SELECT peer, SUM(path IS NOT '') AS c, SUM(wrong) AS wrong,
+           SUM(NOT wrong AND IFNULL(score, -1) >= 0.8) AS ok
+    FROM (
+        SELECT peer, path, acoustid_score AS score,
+               (IFNULL(acoustid_score, -1) >= 0 AND acoustid_score < 0.5)
+               OR id IN (SELECT MAX(h.id) FROM download_history h
+                         JOIN bad_flags b ON b.path = h.path GROUP BY h.path) AS wrong
+        FROM download_history
+        WHERE source='slskd' AND IFNULL(peer, '') != ''
+    ) GROUP BY peer
+"""
+
+
+def _peer_reputation(conn) -> dict[str, int]:
+    """Ranking adjustment per Soulseek peer, from how their past files turned
+    out. Peers without a record are absent (0). Cached 60s."""
+    now = time.time()
+    with _peer_rep_lock:
+        if now - _peer_rep_cache["at"] < 60:
+            return _peer_rep_cache["rep"]
+    rep = {r["peer"]: min(10, 2 * r["ok"]) - min(60, 20 * r["wrong"])
+           for r in conn.execute(_PEER_COUNTS_SQL)}
+    with _peer_rep_lock:
+        _peer_rep_cache.update(at=now, rep=rep)
+    return rep
+
+
+def _queue_redownload(conn, artist: str, title: str, album: str, old_path: str,
+                      query: str = "", verify_replace: bool = False) -> None:
+    """Queue a 1-track job that replaces old_path. The caller commits."""
+    # This is a fresh track row, so its tried-peer list starts empty and the
+    # scorer would happily pick the same peer and the same file that produced
+    # the copy being replaced. download_history remembers who that was.
+    tried = ""
+    if old_path:
+        prev = conn.execute(
+            "SELECT peer FROM download_history WHERE path=? AND IFNULL(peer,'')!=''"
+            " ORDER BY id DESC LIMIT 1", (old_path,)
+        ).fetchone()
+        if prev:
+            tried = prev["peer"]
+            logger.info(f"[library] Avoiding previous peer {tried!r} for {title!r}")
+    cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO import_jobs(source,source_type,source_url,nav_playlist,status) VALUES(?,?,?,?,?)",
+        ("library", "redownload", "", 0, "queued"),
+    )
+    cur.execute(
+        "INSERT INTO tracks(job_id,artist,album,title,download_source,force_overwrite,"
+        "custom_search,replace_path,slskd_tried_users,verify_replace)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (cur.lastrowid, artist, album, title, "slskd", 1, query or None,
+         old_path or None, tried, int(verify_replace)),
+    )
+
+
+_self_heal_lock = threading.Lock()   # the button and the daily run must not double-queue
+_NO_VERIFIED_COPY = "No verified copy found — kept the existing file"
+
+
+def self_heal_run(limit: int = 10) -> dict:
+    """Queue verified-only replacements for files that are the wrong song."""
+    out = {"ok": True, "queued": 0, "message": "", "skipped_ok": 0, "skipped_in_flight": 0,
+           "skipped_attempts": 0, "skipped_missing": 0, "skipped_no_metadata": 0}
+    if not (get_setting("acoustid_api_key") or "").strip():
+        out.update(ok=False, message="Needs an AcoustID key — add one in Settings")
+        logger.info("[self-heal] Skipped: no AcoustID key, so no replacement could be verified")
+        return out
+    with _self_heal_lock:
+        conn = get_conn()
+        att = _attention_items(conn)
+        ok_paths = {r["path"] for r in conn.execute("SELECT path FROM ok_flags")}
+        spent = {r["path"] for r in conn.execute("SELECT path FROM heal_attempts WHERE attempts >= 2")}
+        for t in att["low"] + att["flagged"]:
+            if out["queued"] >= limit:
+                break
+            path = t["path"] or ""
+            if path in ok_paths:
+                out["skipped_ok"] += 1
+            elif t["in_flight"]:
+                out["skipped_in_flight"] += 1
+            elif path in spent:
+                out["skipped_attempts"] += 1
+            elif _library_file(path)[1]:
+                out["skipped_missing"] += 1
+            elif not (t["artist"] or "").strip() or not (t["title"] or "").strip():
+                out["skipped_no_metadata"] += 1
+            else:
+                _queue_redownload(conn, t["artist"].strip(), t["title"].strip(),
+                                  (t["album"] or "").strip(), path, verify_replace=True)
+                conn.execute(
+                    "INSERT INTO heal_attempts(path, attempts, last_at) VALUES(?, 1, datetime('now'))"
+                    " ON CONFLICT(path) DO UPDATE SET attempts=attempts+1, last_at=datetime('now')",
+                    (path,))
+                out["queued"] += 1
+                logger.info(f"[self-heal] Looking for a verified copy of {t['artist']} — {t['title']}")
+        conn.commit()
+        conn.close()
+    if out["queued"]:
+        out["message"] = f"Queued {out['queued']} replacement{'' if out['queued'] == 1 else 's'}"
+    else:
+        why = [f"{out[k]} {label}" for k, label in (
+            ("skipped_in_flight", "already being replaced"),
+            ("skipped_attempts", "already tried twice"),
+            ("skipped_missing", "not found on disk"),
+            ("skipped_no_metadata", "without artist or title")) if out[k]]
+        out["message"] = "Nothing to queue" + (": " + ", ".join(why) if why else "")
+    logger.info(f"[self-heal] {out['message']}")
+    return out
+
+
+def _reject_unverified(conn, t: sqlite3.Row, candidate: Path, score) -> None:
+    """A self-heal download that isn't provably the right song: drop it, leave
+    the library alone, and try another peer (up to 4, like other failures)."""
+    peer = t["slskd_download_user"] or ""
+    logger.warning(f"[self-heal] Copy of '{t['title']}' from {peer or '?'} didn't verify"
+                   f" (score {score}) — keeping {t['replace_path']}")
+    try:
+        candidate.unlink()
+    except OSError as ex:
+        logger.warning(f"[self-heal] Could not delete rejected download {candidate}: {ex}")
+    _record_history(conn, t, "", "slskd", peer, score)
+    tried = set(u for u in (t["slskd_tried_users"] or "").split(",") if u)
+    if peer:
+        tried.add(peer)
+    retry = len(tried) < 4
+    conn.execute(
+        "UPDATE tracks SET slskd_state=?, slskd_tried_users=?, slskd_error=?,"
+        " slskd_download_user=NULL, slskd_download_filename=NULL,"
+        " slskd_search_id=NULL WHERE id=?",
+        ("pending" if retry else "failed", ",".join(tried),
+         f"Copy from {peer} didn't verify; trying another peer" if retry else _NO_VERIFIED_COPY,
+         t["id"]),
+    )
 
 
 _lib_keys_cache: dict = {"at": 0.0, "keys": set()}
@@ -3299,15 +3485,27 @@ def _worker_tick():
         for r in results:
             by_user.setdefault(r["username"], []).append(r)
 
-        # Pick the user with the best combination of coverage, speed, and free slot
+        # Pick the user with the best combination of coverage, speed, and free
+        # slot, adjusted for how their past files turned out
+        rep = _peer_reputation(conn)
+
         def _user_total_score(username, files):
             coverage = _score_user_album_coverage(files, album_tracks)
             speed_bonus = min(files[0].get("upload_speed", 0) / (1024 * 1024), 10)
             slot_bonus = 5 if files[0].get("has_slot") else 0
-            return coverage * 10 + speed_bonus + slot_bonus
+            # Any coverage beats none, however bad the peer's record.
+            return coverage > 0, coverage * 10 + speed_bonus + slot_bonus + rep.get(username, 0)
 
         best_username = max(by_user, key=lambda u: _user_total_score(u, by_user[u]),
                             default=None)
+        if best_username:
+            def _without_rep(u):
+                covers, total = _user_total_score(u, by_user[u])
+                return covers, total - rep.get(u, 0)
+            raw_best = max(by_user, key=_without_rep)
+            if raw_best != best_username:
+                logger.info(f"[peers] Album job={job['id']}: {best_username} over {raw_best}"
+                            f" on past results ({rep.get(best_username, 0):+d} vs {rep.get(raw_best, 0):+d})")
         conn.execute("UPDATE import_jobs SET preferred_username=? WHERE id=?",
                      (best_username or "", job["id"]))
 
@@ -3430,7 +3628,16 @@ def _worker_tick():
             key=lambda x: x[0],
             reverse=True,
         )
-        best = scored[0][2] if scored and scored[0][0] > 0 else None
+        # Reputation only reorders files that already passed the rules.
+        best = None
+        eligible = [x for x in scored if x[0] > 0]
+        if eligible:
+            rep = _peer_reputation(conn)
+            best = max(eligible, key=lambda x: x[0] + rep.get(x[2]["username"], 0))[2]
+            was, now = eligible[0][2]["username"], best["username"]
+            if was != now:
+                logger.info(f"[peers] '{meta.title}': {now} over {was} on past results"
+                            f" ({rep.get(now, 0):+d} vs {rep.get(was, 0):+d})")
         # Nothing passed the rules — let the LLM look at what they rejected. Not
         # for overwrites: a wrong guess there would replace a file you have.
         if not best and scored and use_ai and not t["force_overwrite"]:
@@ -3488,9 +3695,12 @@ def _worker_tick():
                 f"[slskd] All {len(tried)} peer(s) with '{meta.title}' already tried"
             )
             conn.execute(
-                "UPDATE tracks SET slskd_state='needs_search', slskd_error=? WHERE id=?",
+                "UPDATE tracks SET slskd_state='needs_search', slskd_error=? WHERE id=?"
+                if not t["verify_replace"] else
+                "UPDATE tracks SET slskd_state='failed', slskd_error=? WHERE id=?",
                 # Kept under the 80 chars the attention row renders.
-                (f"Tried all {len(tried)} peer{'' if len(tried) == 1 else 's'}"
+                (_NO_VERIFIED_COPY if t["verify_replace"] else
+                 f"Tried all {len(tried)} peer{'' if len(tried) == 1 else 's'}"
                  " with this file — start over to allow them again.",
                  t["id"]),
             )
@@ -3505,6 +3715,11 @@ def _worker_tick():
                     " slskd_search_id=NULL WHERE id=?",
                     (t["id"],),
                 )
+            elif t["verify_replace"]:
+                # Nobody asked for this one by hand, so don't make it a chore.
+                logger.info(f"[self-heal] No copy of '{meta.title}' found")
+                conn.execute("UPDATE tracks SET slskd_state='failed', slskd_error=? WHERE id=?",
+                             (_NO_VERIFIED_COPY, t["id"]))
             else:
                 logger.warning(f"[slskd] Still no results for '{meta.title}' after {attempt+1} attempts")
                 conn.execute(
@@ -3583,6 +3798,15 @@ def _worker_tick():
             except ValueError:
                 pass
             logger.info(f"[slskd] Found file for '{t['title']}': {candidate.name}")
+            verdict = None
+            if t["verify_replace"]:
+                # Fingerprint it here in the watch folder: move_file overwrites,
+                # so nothing in the library may be touched before this passes.
+                verdict = _acoustid.verify_detail(candidate, t["artist"] or "", t["title"] or "")
+                if verdict[0] is None or verdict[0] < 0.5:
+                    _reject_unverified(conn, t, candidate, verdict[0])
+                    conn.commit()
+                    continue
             target = Organizer.target_path(t, candidate)
             logger.info(f"[slskd] Moving to library ({library}): {target}")
             try:
@@ -3590,7 +3814,8 @@ def _worker_tick():
                                                    force_overwrite=bool(t["force_overwrite"]))
                 logger.info(f"[slskd] Organized to: {result}")
                 tag_file(Path(result), t)
-                aid = _acoustid.verify_detail(Path(result), t["artist"] or "", t["title"] or "")
+                aid = verdict or _acoustid.verify_detail(
+                    Path(result), t["artist"] or "", t["title"] or "")
                 aid_score = aid[0]
                 _cleanup_replaced_file(conn, t, result)
                 _record_history(conn, t, result, "slskd", t["slskd_download_user"] or "", aid_score)
@@ -4161,7 +4386,8 @@ def _queue_stats(conn) -> dict:
 def _attention_items(conn) -> dict:
     """The three manual-intervention buckets, gathered in one place:
     tracks needing a custom search, files flagged as bad grabs, and
-    files whose AcoustID fingerprint says they're the wrong song."""
+    files whose AcoustID fingerprint says they're the wrong song (unless the
+    user listened and said otherwise). in_flight: a re-download is queued."""
     needs = conn.execute(
         "SELECT id, artist, title, album, slskd_error, slskd_tried_users FROM tracks"
         " WHERE slskd_state='needs_search' ORDER BY id DESC"
@@ -4177,8 +4403,14 @@ def _attention_items(conn) -> dict:
         " FROM library_index"
         " WHERE acoustid_score IS NOT NULL AND acoustid_score >= 0 AND acoustid_score < 0.5"
         " AND path NOT IN (SELECT path FROM bad_flags)"
+        " AND path NOT IN (SELECT path FROM ok_flags)"
         " ORDER BY acoustid_score"
     ).fetchall()
+    replacing = {r["replace_path"] for r in conn.execute(
+        "SELECT replace_path FROM tracks WHERE replace_path IS NOT NULL"
+        " AND IFNULL(slskd_state, 'pending') NOT IN ('completed', 'failed')")}
+    flagged, low = ([{**dict(r), "in_flight": r["path"] in replacing} for r in rows]
+                    for rows in (flagged, low))
     return {"needs": needs, "flagged": flagged, "low": low}
 
 
@@ -4682,19 +4914,21 @@ def stats_page():
             aid["verified"] += 1
     fmts = sorted(fmt_counts.items(), key=lambda kv: -kv[1])
 
-    hist_total = conn.execute("SELECT COUNT(*) FROM download_history").fetchone()[0]
+    # path='' rows are copies self-heal rejected, not downloads.
+    hist_total = conn.execute(
+        "SELECT COUNT(*) FROM download_history WHERE path IS NOT ''").fetchone()[0]
     hist_7 = conn.execute(
-        "SELECT COUNT(*) FROM download_history WHERE completed_at >= datetime('now','-7 day')"
+        "SELECT COUNT(*) FROM download_history WHERE path IS NOT '' AND completed_at >= datetime('now','-7 day')"
     ).fetchone()[0]
     hist_30 = conn.execute(
-        "SELECT COUNT(*) FROM download_history WHERE completed_at >= datetime('now','-30 day')"
+        "SELECT COUNT(*) FROM download_history WHERE path IS NOT '' AND completed_at >= datetime('now','-30 day')"
     ).fetchone()[0]
     sources = conn.execute(
-        "SELECT source, COUNT(*) AS c FROM download_history GROUP BY source ORDER BY c DESC"
+        "SELECT source, COUNT(*) AS c FROM download_history WHERE path IS NOT ''"
+        " GROUP BY source ORDER BY c DESC"
     ).fetchall()
     top_peers = conn.execute(
-        "SELECT peer, COUNT(*) AS c FROM download_history"
-        " WHERE peer IS NOT NULL AND peer != '' GROUP BY peer ORDER BY c DESC LIMIT 5"
+        f"SELECT * FROM ({_PEER_COUNTS_SQL}) WHERE c > 0 ORDER BY c DESC LIMIT 5"
     ).fetchall()
     outcomes = conn.execute(
         "SELECT SUM(CASE WHEN slskd_state='completed' THEN 1 ELSE 0 END) AS done,"
@@ -4704,7 +4938,7 @@ def stats_page():
     ).fetchone()
     recent = conn.execute(
         "SELECT artist, title, source, peer, ext, completed_at"
-        " FROM download_history ORDER BY id DESC LIMIT 12"
+        " FROM download_history WHERE path IS NOT '' ORDER BY id DESC LIMIT 12"
     ).fetchall()
     conn.close()
     return render_template(
@@ -4728,7 +4962,7 @@ def settings():
         "acoustid_api_key",
         "ollama_url", "ollama_model",
         "quality", "replace_existing",
-        "library_scan_interval", "playlist_sync_interval",
+        "library_scan_interval", "playlist_sync_interval", "self_heal",
         "app_username", "app_password_hash",
     ]
     if request.method == "POST":
@@ -4914,7 +5148,7 @@ def retry_track(track_id):
     conn = get_conn()
     track = conn.execute(
         "SELECT slskd_search_id, slskd_tried_users, local_path, slskd_state,"
-        " slskd_download_user, slskd_download_filename FROM tracks WHERE id=?",
+        " verify_replace, replace_path, slskd_download_user, slskd_download_filename FROM tracks WHERE id=?",
         (track_id,),
     ).fetchone()
     # A retried download mustn't arrive later and be claimed by another track.
@@ -4942,6 +5176,9 @@ def retry_track(track_id):
     # also covers a format change, where the new file lands at a different path
     # and would otherwise leave the old one behind.
     existing = ((track["local_path"] or "").strip() if track else "")
+    if not existing and track and track["verify_replace"]:
+        # A self-heal that found nothing still has its file to replace.
+        existing = track["replace_path"] or ""
 
     conn.execute(
         "UPDATE tracks SET slskd_state='pending', slskd_search_attempt=0,"
@@ -5199,6 +5436,7 @@ def api_library_flag_bad():
             "INSERT OR REPLACE INTO bad_flags(path, artist, title) VALUES(?,?,?)",
             (path, (data.get("artist") or "").strip(), (data.get("title") or "").strip()),
         )
+        conn.execute("DELETE FROM ok_flags WHERE path=?", (path,))   # the newer opinion wins
     else:
         conn.execute("DELETE FROM bad_flags WHERE path=?", (path,))
     conn.commit()
@@ -5217,35 +5455,38 @@ def api_library_redownload():
     if not artist or not title:
         return jsonify({"ok": False, "error": "artist and title required"}), 400
     conn = get_conn()
-    # This is a fresh track row, so its tried-peer list starts empty and the
-    # scorer would happily pick the same peer and the same file that produced
-    # the copy being replaced. download_history remembers who that was.
-    tried = ""
-    if old_path:
-        prev = conn.execute(
-            "SELECT peer FROM download_history WHERE path=? AND IFNULL(peer,'')!=''"
-            " ORDER BY id DESC LIMIT 1", (old_path,)
-        ).fetchone()
-        if prev:
-            tried = prev["peer"]
-            logger.info(f"[library] Avoiding previous peer {tried!r} for {title!r}")
-    cur = conn.cursor()
-    cur.execute(
-        "INSERT INTO import_jobs(source,source_type,source_url,nav_playlist,status) VALUES(?,?,?,?,?)",
-        ("library", "redownload", "", 0, "queued"),
-    )
-    cur.execute(
-        "INSERT INTO tracks(job_id,artist,album,title,download_source,force_overwrite,"
-        "custom_search,replace_path,slskd_tried_users)"
-        " VALUES(?,?,?,?,?,?,?,?,?)",
-        (cur.lastrowid, artist, album, title, "slskd", 1, query or None,
-         old_path or None, tried),
-    )
+    _queue_redownload(conn, artist, title, album, old_path, query)
     conn.commit()
     conn.close()
     logger.info(f"[library] Re-download queued: {artist} — {title}"
                 + (f" (custom search: {query!r})" if query else ""))
     return jsonify({"ok": True})
+
+
+@app.route("/api/library/mark-ok", methods=["POST"])
+def api_library_mark_ok():
+    """The user listened and says this file is right (or takes that back).
+    Keyed by the path as given, like bad_flags, so it matches library_index."""
+    data = _json_body()
+    path = (data.get("path") or "").strip()
+    _, err = _library_file(path)
+    if err:
+        return jsonify({"ok": False, "error": err}), 400
+    conn = get_conn()
+    if data.get("ok"):
+        conn.execute("INSERT OR REPLACE INTO ok_flags(path) VALUES(?)", (path,))
+        conn.execute("DELETE FROM bad_flags WHERE path=?", (path,))
+    else:
+        conn.execute("DELETE FROM ok_flags WHERE path=?", (path,))
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/library/self-heal", methods=["POST"])
+def api_library_self_heal():
+    res = self_heal_run()
+    return jsonify({k: res[k] for k in ("ok", "queued", "message")})
 
 
 def _library_file(raw: str) -> tuple[Optional[Path], str]:
@@ -5402,6 +5643,26 @@ def _prune_empty_parents(start: Path) -> None:
         except OSError:
             return
         d = d.parent
+
+
+_AUDIO_MIMETYPES = {
+    ".flac": "audio/flac", ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".aac": "audio/aac",
+    ".ogg": "audio/ogg", ".opus": "audio/ogg", ".wav": "audio/wav", ".aif": "audio/aiff",
+    ".aiff": "audio/aiff", ".wma": "audio/x-ms-wma",
+}
+
+
+@app.route("/api/library/audio")
+def api_library_audio():
+    """Stream one library file, so a suspect download can be checked by ear."""
+    p, err = _library_file(request.args.get("path") or "")
+    if err:
+        return jsonify({"ok": False, "error": err}), 404 if err == "file not found" else 400
+    mimetype = _AUDIO_MIMETYPES.get(p.suffix.lower())
+    if not mimetype:   # the library folder is for audio; don't hand out anything else
+        return jsonify({"ok": False, "error": "not an audio file"}), 400
+    # conditional=True answers Range requests, which iOS needs to play at all.
+    return send_file(p, mimetype=mimetype, conditional=True)
 
 
 @app.route("/api/library/track-info/<int:lib_id>")
