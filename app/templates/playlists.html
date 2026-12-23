@@ -76,6 +76,7 @@
         {% if job.source_url %}
         <a class="menu-item" href="{{ job.source_url }}" target="_blank" rel="noopener">{{ ic.icon('external', 16) }} Open original</a>
         {% endif %}
+        <button class="menu-item danger" data-name="{{ job.playlist_name or job.source_url }}" onclick="removePl({{ job.id }},this.dataset.name)">{{ ic.icon('trash', 16) }} Remove…</button>
       </div>
     </details>
   </div>
@@ -105,6 +106,18 @@
 </div>
 {% endfor %}
 </div>
+
+<dialog class="rm-sheet" id="rm" aria-labelledby="rm-title">
+  <div class="rm-head">
+    <h2 id="rm-title"></h2>
+    <button type="button" class="rm-close" aria-label="Cancel" onclick="document.getElementById('rm').close()">{{ ic.icon('x', 22) }}</button>
+  </div>
+  <p class="rm-note" id="rm-note"></p>
+  <div class="rm-list" id="rm-list"></div>
+  <p class="rm-error" id="rm-error" role="alert"></p>
+  <button type="button" class="rm-btn danger" id="rm-delete"></button>
+  <button type="button" class="rm-btn" id="rm-keep">Remove playlist, keep all songs</button>
+</dialog>
 {% endif %}
 
 <script>
@@ -195,6 +208,106 @@ function regenM3u(jobId, name, btn) {
     .then(d => d.ok ? plResult(jobId, `✓ M3U rebuilt with ${d.count} tracks`, 'ok') : plResult(jobId, `✗ ${d.error}`, 'err'))
     .catch(() => plResult(jobId, '✗ Network error', 'err'))
     .finally(() => { btn.disabled = false; });
+}
+
+// ── Remove a playlist, with or without its songs ──
+let rmJob = 0, rmFiles = [];
+const rmEl = id => document.getElementById('rm-' + id);
+
+function removePl(jobId, name) {
+  rmJob = jobId;
+  rmFiles = [];
+  rmEl('title').textContent = `Remove “${name}”`;
+  rmEl('note').textContent = 'Looking up its songs…';
+  rmEl('list').innerHTML = '';
+  rmEl('error').textContent = '';
+  rmEl('delete').hidden = true;
+  rmEl('keep').disabled = false;
+  document.getElementById('rm').showModal();
+  fetch(`/api/playlists/${jobId}/files`).then(r => r.json()).then(d => {
+    if (rmJob !== jobId) return;            // another playlist was opened meanwhile
+    if (!d.ok) throw new Error(d.error);
+    rmFiles = d.files;
+    rmEl('note').textContent = rmFiles.length
+      ? 'It stops syncing and disappears from Navidrome. Ticked songs are deleted from your server for good.'
+      : 'It stops syncing and disappears from Navidrome. None of its songs are in your library.';
+    rmEl('list').innerHTML =
+        rmGroup('Downloaded by this playlist', f => f.downloaded && !f.also_in, true)
+      + rmGroup('Not downloaded by this playlist', f => !f.downloaded && !f.also_in, false)
+      + rmGroup('Kept: also in another playlist', f => f.also_in, null);
+    rmEl('delete').hidden = !rmFiles.some(f => !f.also_in);
+    rmCount();
+  }).catch(e => {
+    if (rmJob !== jobId) return;
+    rmEl('note').textContent = '';
+    rmEl('error').textContent = 'Could not look up its songs' + (e.message ? ': ' + e.message : '');
+  });
+}
+
+// ticked: true/false = starts that way, null = not up for deletion.
+function rmGroup(label, belongs, ticked) {
+  const rows = rmFiles.map((f, i) => belongs(f) ? `
+    <label class="rm-row">
+      ${ticked === null ? '' : `<input type="checkbox" class="rm-pick" data-i="${i}" ${ticked ? 'checked' : ''}>`}
+      <span class="missing-info">
+        <span class="missing-title">${esc(f.title || f.path.split('/').pop())}</span>
+        <span class="missing-sub">${esc(f.artist)}${f.also_in ? ' · in ' + esc(f.also_in) : ''}</span>
+      </span>
+    </label>` : '').filter(Boolean);
+  if (!rows.length) return '';
+  return `<section><label class="rm-row rm-group">
+    ${ticked === null ? '' : `<input type="checkbox" class="rm-all" ${ticked ? 'checked' : ''}>`}
+    <span>${label} (${rows.length})</span></label>${rows.join('')}</section>`;
+}
+
+function rmCount() {
+  document.querySelectorAll('.rm-all').forEach(all => {
+    const picks = [...all.closest('section').querySelectorAll('.rm-pick')];
+    const on = picks.filter(p => p.checked).length;
+    all.checked = on === picks.length;
+    all.indeterminate = on > 0 && on < picks.length;
+  });
+  const picked = rmPicked(), n = picked.length;
+  const mb = picked.reduce((sum, f) => sum + f.size, 0) / 1e6;
+  rmEl('delete').disabled = !n;
+  rmEl('delete').textContent = n
+    ? `Delete ${n} song${n !== 1 ? 's' : ''} (${mb >= 1000 ? (mb / 1000).toFixed(1) + ' GB' : Math.ceil(mb) + ' MB'}) and remove`
+    : 'No songs ticked';
+}
+
+function rmPicked() {
+  return [...document.querySelectorAll('.rm-pick:checked')].map(c => rmFiles[c.dataset.i]);
+}
+
+function rmSubmit(paths) {
+  const jobId = rmJob, sheet = document.getElementById('rm');
+  rmEl('error').textContent = '';
+  rmEl('delete').disabled = rmEl('keep').disabled = true;
+  fetch(`/api/playlists/${jobId}/remove`, {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({delete: paths}),
+  }).then(r => r.json()).then(d => {
+    if (!d.ok) throw new Error(d.error);
+    sheet.close();
+    document.getElementById('plcard-' + jobId).remove();
+    if (!document.querySelector('.pl-card')) { location.reload(); return; }
+    showToast('Playlist removed' + (d.deleted ? `, ${d.deleted} song${d.deleted !== 1 ? 's' : ''} deleted` : ', songs kept'), 3500);
+  }).catch(e => {
+    rmEl('error').textContent = e.message || 'Could not remove it';
+    rmEl('keep').disabled = false;
+    rmCount();
+  });
+}
+
+if (document.getElementById('rm')) {
+  rmEl('list').addEventListener('change', e => {
+    if (e.target.matches('.rm-all')) {
+      e.target.closest('section').querySelectorAll('.rm-pick').forEach(p => { p.checked = e.target.checked; });
+    }
+    rmCount();
+  });
+  rmEl('delete').addEventListener('click', () => rmSubmit(rmPicked().map(f => f.path)));
+  rmEl('keep').addEventListener('click', () => rmSubmit([]));
 }
 
 function retryAllMissing(jobId, btn) {

@@ -2731,7 +2731,10 @@ def write_playlist_m3u(job_id: int, playlist_name: str, trigger_scan: bool = Tru
     m3u_path = _m3u_path_for(playlist_name)
     conn = get_conn()
     job_row = conn.execute("SELECT source_url FROM import_jobs WHERE id=?", (job_id,)).fetchone()
-    source_url = (job_row["source_url"] if job_row else "") or ""
+    if not job_row:   # removed since the caller looked; don't write its M3U back
+        conn.close()
+        return
+    source_url = job_row["source_url"] or ""
     merged, idx_count, fs_count, miss_count = _build_playlist_entries(
         conn, job_id, playlist_name, source_url, allow_refetch=False
     )
@@ -2887,6 +2890,11 @@ def _sync_one_playlist(job_id: int, playlist_name: str, source_url: str,
     if not fetched:
         return {"new": 0, "total": 0, "skipped": "source returned no tracks"}
     conn = get_conn()
+    # The fetch is slow, and the nightly run lists its jobs up front: a playlist
+    # removed meanwhile must not come back and queue its songs again.
+    if not conn.execute("SELECT 1 FROM import_jobs WHERE id=?", (job_id,)).fetchone():
+        conn.close()
+        return {"new": 0, "total": len(fetched), "skipped": "playlist was removed"}
     # Shrink guard: a partial fetch (provider hiccup, pagination failure) must not
     # replace a full snapshot. A deliberate large removal at the source can be
     # forced through with the playlist's manual Regenerate button.
@@ -4550,6 +4558,202 @@ def api_playlist_rename(job_id):
         logger.warning(f"[m3u] Rename wrote no M3U for '{new_name}': {ex}")
     logger.info(f"[playlist] Renamed job {job_id}: {old_name or '(unnamed)'} → {new_name}")
     return jsonify({"ok": True, "name": new_name})
+
+
+def _other_playlist_finder(conn, job_id: int):
+    """find(artist, title) -> (id, name) of another import that has this song,
+    or None. Matches as loosely as the M3U builder does, so it errs on the side
+    of saying a song is still wanted."""
+    def title_key(title):
+        return _strip_version_tail(_norm_meta(title)) or (title or "").strip().lower()
+
+    by_title: dict[str, list] = {}
+    for r in conn.execute(
+        "SELECT j.id, COALESCE(NULLIF(j.playlist_name, ''), j.source_url) AS name, s.artist, s.title"
+        " FROM import_jobs j JOIN (SELECT job_id, artist, title FROM playlist_tracks"
+        " UNION SELECT job_id, artist, title FROM tracks) s ON s.job_id = j.id"
+        " WHERE j.id != ? AND j.source_url != '' ORDER BY j.id DESC", (job_id,)
+    ):
+        by_title.setdefault(title_key(r["title"]), []).append((r["artist"], r["id"], r["name"]))
+
+    def find(artist, title):
+        na, na_first = _norm_meta(artist), _norm_key(artist, "")[0]
+        for other, jid, name in by_title.get(title_key(title), []):
+            if (_artist_overlap(_norm_meta(other), na, na_first)
+                    or _artist_overlap(_norm_key(other, "")[0], na, na_first)):
+                return jid, name
+        return None
+    return find
+
+
+def _playlist_files(conn, job_id: int) -> list[dict]:
+    """The library files behind a playlist's songs, and why each is there:
+      downloaded — this playlist fetched it (or it's a re-download of one it did)
+      also_in    — (id, name) of another import with the same song, else None
+    Only exact paths from the database count; the M3U builder's filename
+    guessing is fine for a playlist entry but not for deciding what to delete."""
+    def key(r):
+        return _norm_key(r["artist"] or "", r["title"] or "")
+
+    downloads = conn.execute(
+        "SELECT d.job_id, j.source_type, d.path, d.artist, d.title FROM ("
+        " SELECT job_id, path, artist, title FROM download_history WHERE path IS NOT ''"
+        " UNION SELECT job_id, local_path, artist, title FROM tracks WHERE slskd_state='completed'"
+        ") d LEFT JOIN import_jobs j ON j.id = d.job_id"
+        " WHERE d.path IS NOT NULL AND (d.job_id=? OR j.source_type='redownload')", (job_id,)
+    ).fetchall()
+    own = [r for r in downloads if r["job_id"] == job_id]
+    own_keys = {key(r) for r in own}
+    own += [r for r in downloads if r["job_id"] != job_id and key(r) in own_keys]
+    own_paths = {r["path"] for r in own}
+    wanted = {key(r) for r in conn.execute(
+        "SELECT artist, title FROM playlist_tracks WHERE job_id=?"
+        " UNION SELECT artist, title FROM tracks WHERE job_id=?", (job_id, job_id))}
+    wanted = {k for k in wanted if k[1]}
+    indexed = [r for r in conn.execute("SELECT path, artist, title FROM library_index WHERE path != ''")
+               if r["path"] in own_paths or key(r) in wanted]
+
+    find_other = _other_playlist_finder(conn, job_id)
+    files: dict[Path, dict] = {}
+    for r in indexed + own:   # the index first: it has the file's current tags
+        p, err = _library_file(r["path"])
+        if err:
+            continue   # gone already, or not ours to touch
+        f = files.setdefault(p, {"file": p, "path": str(p), "stored": set(), "artist": r["artist"] or "",
+                                 "title": r["title"] or "", "downloaded": False, "also_in": None})
+        f["stored"].update((r["path"], str(p)))
+        f["downloaded"] = f["downloaded"] or r["path"] in own_paths
+        f["also_in"] = f["also_in"] or find_other(r["artist"], r["title"])
+    return sorted(files.values(), key=lambda f: (f["artist"].lower(), f["title"].lower()))
+
+
+@app.route("/api/playlists/<int:job_id>/files")
+def api_playlist_files(job_id):
+    """What removing this playlist could delete, for the user to choose from."""
+    conn = get_conn()
+    if not conn.execute("SELECT 1 FROM import_jobs WHERE id=?", (job_id,)).fetchone():
+        conn.close()
+        return jsonify({"ok": False, "error": "Playlist not found"}), 404
+    files = _playlist_files(conn, job_id)
+    conn.close()
+    return jsonify({"ok": True, "files": [
+        {"path": f["path"], "artist": f["artist"], "title": f["title"], "downloaded": f["downloaded"],
+         "also_in": f["also_in"][1] if f["also_in"] else None, "size": f["file"].stat().st_size}
+        for f in files]})
+
+
+@app.route("/api/playlists/<int:job_id>/remove", methods=["POST"])
+def api_playlist_remove(job_id):
+    """Forget a playlist: stop syncing it, drop its queue, M3U and Navidrome
+    copy. Library files are kept except those listed in `delete`, and of those
+    only ones that belong to this playlist and no other are honoured."""
+    chosen = _json_body().get("delete") or []
+    if not isinstance(chosen, list):
+        return jsonify({"ok": False, "error": "delete must be a list of paths"}), 400
+    chosen = {p for p in chosen if isinstance(p, str)}
+    conn = get_conn()
+    job = conn.execute("SELECT * FROM import_jobs WHERE id=?", (job_id,)).fetchone()
+    if not job:
+        conn.close()
+        return jsonify({"ok": False, "error": "Playlist not found"}), 404
+    name = (job["playlist_name"] or "").strip()
+
+    files = _playlist_files(conn, job_id)
+    gone, errors = [], []
+    for f in files:
+        if f["path"] not in chosen or f["also_in"]:
+            continue
+        try:
+            f["file"].unlink()
+            gone.append(f)
+            logger.info(f"[playlist] Deleted {f['path']}")
+        except OSError as ex:
+            errors.append(ex)
+            logger.warning(f"[playlist] Could not delete {f['path']}: {ex}")
+    for parent in {f["file"].parent for f in gone}:
+        _prune_empty_parents(parent)
+
+    dropped = []   # queue rows whose search or transfer needs cancelling
+    for path in {p for f in gone for p in f["stored"]}:
+        for table in ("library_index", "bad_flags", "ok_flags", "heal_attempts"):
+            conn.execute(f"DELETE FROM {table} WHERE path=?", (path,))
+        # Whoever queued them: a finished row would make the song look owned,
+        # and a pending replacement would bring it back.
+        dropped += conn.execute("SELECT * FROM tracks WHERE local_path=? OR (replace_path=?"
+                                " AND slskd_state != 'completed')", (path, path)).fetchall()
+    conn.executemany("DELETE FROM tracks WHERE id=?", [(t["id"],) for t in dropped])
+
+    if not errors:
+        # Songs another playlist has are its now, including ones still queued:
+        # that playlist never queued its own copy, and removing it later should
+        # offer them for deletion.
+        find_other = _other_playlist_finder(conn, job_id)
+        for t in conn.execute("SELECT * FROM tracks WHERE job_id=?", (job_id,)).fetchall():
+            other = find_other(t["artist"], t["title"])
+            if other:
+                conn.execute(
+                    "UPDATE tracks SET job_id=?, slskd_state=CASE slskd_state"
+                    " WHEN 'album_queued' THEN 'pending' ELSE slskd_state END WHERE id=?",
+                    (other[0], t["id"]))
+            else:
+                conn.execute("DELETE FROM tracks WHERE id=?", (t["id"],))
+                dropped.append(t)
+        for f in files:
+            if f["also_in"]:
+                conn.executemany("UPDATE download_history SET job_id=? WHERE job_id=? AND path=?",
+                                 [(f["also_in"][0], job_id, p) for p in f["stored"]])
+        conn.execute("DELETE FROM playlist_tracks WHERE job_id=?", (job_id,))
+        conn.execute("DELETE FROM import_jobs WHERE id=?", (job_id,))
+    conn.commit()
+    conn.close()
+    with _lib_keys_lock:
+        _lib_keys_cache["at"] = 0.0
+    with _fs_index_lock:
+        _fs_index_cache["built_at"] = 0.0
+
+    # slskd and Navidrome can each take many seconds to answer; don't make the
+    # user wait for them.
+    threading.Thread(target=_after_playlist_remove, daemon=True, args=(
+        dropped, "" if errors else job["album_search_id"], "" if errors else name)).start()
+    if errors:
+        # Still listed, so there's a way to try again.
+        return jsonify({"ok": False, "deleted": len(gone),
+                        "error": f"Deleted {len(gone)}, but {len(errors)} could not be deleted"
+                                 f" ({errors[0].strerror or errors[0]}). The playlist was kept."}), 500
+    logger.info(f"[playlist] Removed job {job_id} '{name or job['source_url']}', deleted {len(gone)} file(s)")
+    return jsonify({"ok": True, "deleted": len(gone)})
+
+
+def _after_playlist_remove(dropped: list, album_search_id: str, name: str) -> None:
+    """The slow half of removing a playlist: slskd, the M3U and Navidrome."""
+    try:
+        slskd = SlskdClient()
+        for t in dropped:
+            if t["slskd_state"] == "downloading":
+                slskd.cancel_download(t["slskd_download_user"] or "", t["slskd_download_filename"] or "")
+            elif t["slskd_state"] == "queued" and t["slskd_search_id"]:
+                slskd.cancel_search(t["slskd_search_id"])
+        if album_search_id:
+            slskd.cancel_search(album_search_id)
+    except Exception as ex:
+        logger.warning(f"[playlist] Could not cancel transfers: {ex}")
+    try:
+        if name:
+            m3u = _m3u_path_for(name)
+            m3u.unlink(missing_ok=True)
+            # Imports can share a name, and so an M3U: write it again for one that's left.
+            conn = get_conn()
+            same = [r for r in conn.execute("SELECT id, playlist_name FROM import_jobs"
+                                            " WHERE playlist_name != '' ORDER BY id DESC")
+                    if _m3u_path_for(r["playlist_name"]) == m3u]
+            conn.close()
+            if same:
+                write_playlist_m3u(same[0]["id"], same[0]["playlist_name"], trigger_scan=False)
+            if not m3u.exists():
+                _navidrome_delete_imported(name)
+        _navidrome_start_scan()
+    except Exception as ex:
+        logger.warning(f"[playlist] Could not clean up '{name}': {ex}")
 
 
 @app.route("/api/playlists/<int:job_id>/retry-missing", methods=["POST"])
