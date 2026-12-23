@@ -2824,18 +2824,49 @@ def write_playlist_m3u(job_id: int, playlist_name: str, trigger_scan: bool = Tru
     _sync_navidrome_after_m3u(playlist_name, trigger_scan=trigger_scan)
 
 
+_nav_scan: dict = {"wanted": False, "running": False}
+_nav_scan_lock = threading.Lock()
+
+
 def _navidrome_start_scan() -> None:
+    """Have Navidrome scan, in the background. It answers "ok" to a scan request
+    but ignores it while another scan is running, so the last songs of a batch
+    never reached their playlist. Wait for its turn instead; requests that come
+    in meanwhile share the one scan."""
     nav_url = (get_setting("navidrome_url") or "").rstrip("/")
     nav_user = get_setting("navidrome_user") or ""
     nav_pass = get_setting("navidrome_pass") or ""
     if not (nav_url and nav_user):
         return
     base = {"u": nav_user, "p": nav_pass, "v": "1.16.1", "c": "slskdsync", "f": "json"}
-    try:
-        requests.post(f"{nav_url}/rest/startScan", data=base, timeout=10)
-        logger.info("[nav] Triggered Navidrome scan")
-    except Exception as ex:
-        logger.warning(f"[nav] startScan failed: {ex}")
+    with _nav_scan_lock:
+        _nav_scan["wanted"] = True
+        if _nav_scan["running"]:
+            return
+        _nav_scan["running"] = True
+    threading.Thread(target=_navidrome_scan_when_free, args=(nav_url, base), daemon=True).start()
+
+
+def _navidrome_scan_when_free(nav_url: str, base: dict) -> None:
+    while True:
+        with _nav_scan_lock:
+            if not _nav_scan["wanted"]:
+                _nav_scan["running"] = False
+                return
+        try:
+            for _ in range(720):   # an hour at most
+                r = requests.post(f"{nav_url}/rest/getScanStatus", data=base, timeout=10)
+                if not r.json().get("subsonic-response", {}).get("scanStatus", {}).get("scanning"):
+                    break
+                time.sleep(5)
+            with _nav_scan_lock:   # whatever is asked for from here on needs another scan
+                _nav_scan["wanted"] = False
+            requests.post(f"{nav_url}/rest/startScan", data=base, timeout=10)
+            logger.info("[nav] Triggered Navidrome scan")
+        except Exception as ex:
+            logger.warning(f"[nav] startScan failed: {ex}")
+            with _nav_scan_lock:
+                _nav_scan["wanted"] = False
 
 
 def _m3u_path_for(playlist_name: str) -> Path:
