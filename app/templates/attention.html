@@ -4,23 +4,25 @@
 <div class="page-head">
   <h1 class="page-title">Needs attention</h1>
   <p class="page-sub">Everything waiting on you, in one place: failed searches, flagged bad grabs, and fingerprint mismatches.</p>
-  {# The triage deck: every suspect file not already being replaced. #}
+  {# The triage decks: every suspect file not already being replaced, and
+     separately (group 'other') the ones that are probably fine. #}
   {% set deck = [] %}
-  {% for t in low if not t.in_flight %}
+  {% for t in low + other_artist if not t.in_flight %}
     {% set _ = deck.append({'path': t.path, 'artist': t.artist or '', 'album': t.album or '', 'title': t.title or '',
-        'flagged': false, 'score': t.acoustid_score,
+        'flagged': false, 'score': t.acoustid_score, 'group': 'other' if t.acoustid_score < 0 else 'main',
         'heard_title': t.acoustid_title or '', 'heard_artist': t.acoustid_artist or ''}) %}
   {% endfor %}
   {% for t in flagged if not t.in_flight %}
     {% set _ = deck.append({'path': t.path, 'artist': t.artist or '', 'album': t.album or '', 'title': t.title or '',
-        'flagged': true}) %}
+        'flagged': true, 'group': 'main'}) %}
   {% endfor %}
-  {% if deck %}
-  <button type="button" class="tri-start" id="tri-start">{{ ic.icon('play', 16) }} Triage {{ deck|length }} by ear</button>
+  {% set main_count = deck|selectattr('group', 'equalto', 'main')|list|length %}
+  {% if main_count %}
+  <button type="button" class="tri-start" id="tri-start" data-group="main">{{ ic.icon('play', 16) }} Triage {{ main_count }} by ear</button>
   {% endif %}
 </div>
 
-{% if not needs and not flagged and not low %}
+{% if not needs and not flagged and not low and not other_artist %}
 <div class="empty-state">
   <div class="empty-icon">{{ ic.icon('check', 40) }}</div>
   <h2 class="empty-title">All clear</h2>
@@ -118,6 +120,29 @@
       <button class="ms-btn ghost" onclick="attFlag(this)">{{ ic.icon('flag', 14) }} Flag bad</button>
     </div>
     {% endif %}
+  </div>
+  {% endfor %}
+</div>
+{% endif %}
+
+{% if other_artist %}
+<div class="att-section">
+  <div class="att-head">
+    <span class="att-title">{{ ic.icon('music', 15) }} Same song, different artist? <span class="att-count">{{ other_artist|length }}</span></span>
+  </div>
+  <p class="att-hint">The title matches but the artist credit doesn’t. That’s usual for cast albums and soundtracks, where
+    your file names the composer and AcoustID names the singer. It could also be a cover. These are never replaced automatically.</p>
+  {% if deck|length > main_count %}
+  <button type="button" class="tri-start" data-group="other">{{ ic.icon('play', 16) }} Check {{ deck|length - main_count }} by ear</button>
+  {% endif %}
+  {% for t in other_artist %}
+  <div class="missing-row att-row" data-path="{{ t.path }}">
+    <div class="missing-info">
+      <div class="missing-title">{{ t.title or '—' }}</div>
+      <div class="missing-sub">{{ t.artist or '' }}{% if t.album %} · {{ t.album }}{% endif %}</div>
+      <div class="missing-sub">Fingerprint credits {{ t.acoustid_artist }}</div>
+    </div>
+    {% if t.in_flight %}<span class="att-replacing">{{ ic.icon('refresh', 14) }} Replacing…</span>{% endif %}
   </div>
   {% endfor %}
 </div>
@@ -315,7 +340,8 @@ async function aiSuggestAll(btn) {
 <script>
 (function () {
   const $ = id => document.getElementById('tri-' + id);
-  const deck = JSON.parse($('data').textContent);
+  const all = JSON.parse($('data').textContent);
+  let deck = [], opener = null;
   const overlay = document.getElementById('tri'), card = $('card'), audio = $('audio');
   // Outside .app-shell, so the page behind can be made inert.
   document.body.appendChild(overlay);
@@ -324,7 +350,7 @@ async function aiSuggestAll(btn) {
   const MIMES = {flac: 'audio/flac', mp3: 'audio/mpeg', m4a: 'audio/mp4', aac: 'audio/aac',
     ogg: 'audio/ogg', opus: 'audio/ogg; codecs=opus', wav: 'audio/wav', aif: 'audio/aiff',
     aiff: 'audio/aiff', wma: 'audio/x-ms-wma'};
-  const refs = new Map();   // card index -> promise of a 30s reference clip URL ('' if none)
+  const refs = new Map();   // item -> promise of a 30s reference clip URL ('' if none)
   let i = 0, kept = 0, replaced = 0, skipped = 0;
   let busy = false, lockUntil = 0, source = 'file', refUrl = '', drag = null;
 
@@ -401,6 +427,7 @@ async function aiSuggestAll(btn) {
   function verdict(item) {
     if (item.flagged) return 'You flagged this';
     if (!item.heard_title) return 'Fingerprint says: not this song';
+    if (item.group === 'other') return 'Same title, credited to ' + item.heard_artist;
     return 'Fingerprint says: “' + item.heard_title + '”' +
       (item.heard_artist ? ' by ' + item.heard_artist : '') +
       (item.score > 0 ? ' (' + Math.floor(item.score * 100) + '%)' : '');
@@ -423,7 +450,7 @@ async function aiSuggestAll(btn) {
       $('finish').focus();
       return;
     }
-    const item = deck[i], at = i;
+    const item = deck[i];
     $('count').textContent = `${i + 1} of ${deck.length}`;
     $('art').style.cssText = window.artStyle(item.album || item.artist);
     $('title').textContent = item.title || '—';
@@ -432,9 +459,9 @@ async function aiSuggestAll(btn) {
     $('switch').hidden = true;
     refUrl = '';
     load('file');
-    if (!refs.has(at)) refs.set(at, findReference(item));
-    refs.get(at).then(url => {
-      if (i !== at || !url) return;
+    if (!refs.has(item)) refs.set(item, findReference(item));
+    refs.get(item).then(url => {
+      if (deck[i] !== item || !url) return;
       refUrl = url;
       $('switch').hidden = false;
     });
@@ -523,15 +550,21 @@ async function aiSuggestAll(btn) {
     behind.forEach(el => el.inert = false);
     // The lists behind are stale once anything was decided.
     if (kept || replaced) location.reload();
-    else document.getElementById('tri-start').focus();
+    else opener.focus();
   }
-  document.getElementById('tri-start').addEventListener('click', () => {
+  document.querySelectorAll('.tri-start').forEach(b => b.addEventListener('click', () => {
+    // Reopening the same group carries on where it was left.
+    if (!busy && opener !== b) {
+      deck = all.filter(item => item.group === b.dataset.group);
+      i = skipped = 0;
+    }
+    opener = b;
     overlay.hidden = false;
     document.body.classList.add('tri-open');
     behind.forEach(el => el.inert = true);
     if (!busy) render();
     $('close').focus({preventScroll: true});
-  });
+  }));
   $('close').addEventListener('click', close);
   $('finish').addEventListener('click', () => { stopAudio(); location.reload(); });
   document.addEventListener('keydown', e => { if (e.key === 'Escape' && !overlay.hidden) close(); });

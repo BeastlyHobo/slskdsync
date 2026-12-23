@@ -473,6 +473,7 @@ function sortTracks(list, key) {
 
 function aidBadgeHtml(score) {
   if (score === null || score === undefined) return '';
+  if (score === -2) return '<span class="aid-badge aid-yellow">Other artist?</span>';
   if (score < 0) return '<span class="aid-badge aid-gray">ID ?</span>';
   // 0 is the "identified as a different recording" sentinel, not 0% confidence.
   if (score === 0) return '<span class="aid-badge aid-red">Wrong song</span>';
@@ -511,9 +512,9 @@ function aidPassesFilter(score) {
   if (f === 'all')       return true;
   if (f === 'unchecked') return score === null || score === undefined;
   if (f === 'matched')   return score != null && score >= 0.8;
-  if (f === 'uncertain') return score != null && score >= 0.5 && score < 0.8;
+  if (f === 'uncertain') return score != null && (score === -2 || score >= 0.5 && score < 0.8);
   if (f === 'mismatch')  return score != null && score >= 0 && score < 0.5;
-  if (f === 'unknown')   return score != null && score < 0;
+  if (f === 'unknown')   return score != null && score < 0 && score !== -2;
   return true;
 }
 
@@ -1266,7 +1267,8 @@ function renderModalMeta(t, d) {
     // 0 is the "identified as some other recording" sentinel, so rendering it
     // as 0% invites reading it as a weak match rather than a wrong file.
     rows.push(['AcoustID',
-      t.acoustid_score < 0  ? 'Not identified'
+      t.acoustid_score === -2 ? 'Same title, other artist'
+    : t.acoustid_score < 0  ? 'Not identified'
     : t.acoustid_score === 0 ? 'Different song'
     : Math.round(t.acoustid_score*100)+'% match']);
   const added = (d && d.indexed_at) || t.indexed_at || '';
@@ -1426,6 +1428,11 @@ function renderAidVerdict(t) {
   el.style.display = '';
   const pct = score >= 0 ? Math.round(score * 100) + '%' : '';
 
+  if (score === -2) {
+    el.innerHTML = `<div class="fx-verdict">🎧 AcoustID has this title, but credits it to ` +
+                   `${esc(t.acoustid_artist)}. Usual for cast albums and soundtracks; otherwise it may be a cover.</div>`;
+    return;
+  }
   if (score < 0) {
     el.innerHTML = '<div class="fx-verdict">🎧 AcoustID could not find this ' +
                    'recording in its database.</div>';
@@ -1436,7 +1443,7 @@ function renderAidVerdict(t) {
                    'but the recording has no name in its database.</div>';
     return;
   }
-  if (!aidDisagrees(t)) {
+  if (score > 0) {   // the server only scores above 0 when the names agree
     el.innerHTML = `<div class="fx-verdict ok">🎧 AcoustID agrees this is ` +
       `“${esc(t.acoustid_title)}”${t.acoustid_artist ? ' by ' + esc(t.acoustid_artist) : ''} · ${pct}</div>`;
     return;

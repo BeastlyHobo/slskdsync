@@ -319,6 +319,7 @@ def init_db():
         "UPDATE settings SET value=? WHERE key='folder_template' AND value=?",
         ("{artist}/{album}/{title}{ext}", "{artist}/{album}/{track_number:02d} - {title}{ext}"),
     )
+    _rejudge_wrong_verdicts(conn)
     conn.commit()
     conn.close()
     # init_db writes settings with raw SQL above — drop anything the cache
@@ -1272,6 +1273,18 @@ class ListenBrainzClient:
 # AcoustID audio fingerprint verification
 # ---------------------------------------------------------------------------
 
+# The fingerprint found a recording with this title by someone else entirely: a
+# cast album tagged with its composer, or a genuine cover. Names can't tell which.
+AID_OTHER_ARTIST = -2.0
+_ARTIST_SPLIT_RE = re.compile(r"\s*[,;/&+]\s*|\s+(?:and|x|with|feat\.?|ft\.?|featuring)\s+", re.IGNORECASE)
+
+
+def _shares_artist(a: str, b: str) -> bool:
+    """Do two credits name at least one artist in common, in any order?"""
+    names = [{_acoustid_norm(n) for n in _ARTIST_SPLIT_RE.split(s or "")} - {""} for s in (a, b)]
+    return bool(names[0] & names[1])
+
+
 def _aid_verdict(results: list, artist: str, title: str) -> tuple[float, str, str]:
     """(score, matched_title, matched_artist) for fingerprint results given as
     (score, title, artist), judged against what the file claims to be.
@@ -1287,11 +1300,42 @@ def _aid_verdict(results: list, artist: str, title: str) -> tuple[float, str, st
         if not nrt:
             return float(score), "", ""
         title_ok = nt and (nt in nrt or nrt in nt)
-        artist_ok = not na or not nra or (na in nra or nra in na)
+        artist_ok = not na or not nra or (na in nra or nra in na) or _shares_artist(artist, rec_artist)
         if title_ok and artist_ok:
             return float(score), rec_title or "", rec_artist or ""
+
+    def title_key(s):
+        return _acoustid_norm(_strip_version_tail(_norm_meta(s)))
+    for _, rec_title, rec_artist in results:
+        # Stricter than above: with no artist to back it up, "Home" inside
+        # "Homecoming" says nothing.
+        if title_key(title) and title_key(rec_title) == title_key(title):
+            return AID_OTHER_ARTIST, rec_title, rec_artist or ""
     _, best_title, best_artist = results[0]
     return 0.0, best_title or "", best_artist or ""
+
+
+def _rejudge_wrong_verdicts(conn) -> None:
+    """Re-check stored "wrong song" verdicts against the names saved with them,
+    so a file isn't left accused by an older, stricter comparison."""
+    for r in conn.execute(
+        "SELECT path, artist, title, acoustid_title, acoustid_artist FROM library_index"
+        " WHERE acoustid_score=0 AND acoustid_title != ''"
+        " UNION SELECT local_path, artist, title, acoustid_title, acoustid_artist FROM tracks"
+        " WHERE acoustid_score=0 AND acoustid_title != ''"
+        " AND local_path NOT IN (SELECT path FROM library_index WHERE path IS NOT NULL)"
+    ).fetchall():
+        score, t, a = _aid_verdict([(1.0, r["acoustid_title"], r["acoustid_artist"])],
+                                   r["artist"] or "", r["title"] or "")
+        if score == 0:
+            continue
+        if score > 0:
+            # It matches, but how confidently wasn't stored: back to unchecked.
+            score, t, a = None, "", ""
+        _save_aid_verdict(conn, r["path"], score, t, a)
+        # The peer who sent it was marked down for it too.
+        conn.execute("UPDATE download_history SET acoustid_score=? WHERE acoustid_score=0"
+                     " AND id=(SELECT MAX(id) FROM download_history WHERE path=?)", (score, r["path"]))
 
 
 def _save_aid_verdict(conn, path: str, score, aid_title: str, aid_artist: str) -> None:
@@ -1437,6 +1481,7 @@ class AcoustIDClient:
         Returns (score, matched_title, matched_artist), where score is:
           None   — key not configured, or fingerprinting failed (don't store)
           -1.0   — fingerprinted but recording not found in AcoustID DB
+          -2.0   — identified: same title, unrelated artist (AID_OTHER_ARTIST)
           0.0    — identified but metadata doesn't match (wrong track)
           0–1.0  — AcoustID confidence score for a matching recording
 
@@ -1460,6 +1505,8 @@ class AcoustIDClient:
                 best_score = results[0][0]
                 logger.warning(f"[AcoustID] {tag} → wrong track ({best_score:.0%} match for"
                                f" \"{verdict[1]}\" by {verdict[2]})")
+            elif verdict[0] == AID_OTHER_ARTIST:
+                logger.info(f"[AcoustID] {tag} → same title, but credited to {verdict[2]}")
             else:
                 logger.info(f"[AcoustID] {tag} → {verdict[0]:.0%} match"
                             + ("" if verdict[1] else " (recording has no metadata in DB)"))
@@ -4392,10 +4439,12 @@ def _queue_stats(conn) -> dict:
 
 
 def _attention_items(conn) -> dict:
-    """The three manual-intervention buckets, gathered in one place:
+    """The manual-intervention buckets, gathered in one place:
     tracks needing a custom search, files flagged as bad grabs, and
     files whose AcoustID fingerprint says they're the wrong song (unless the
-    user listened and said otherwise). in_flight: a re-download is queued."""
+    user listened and said otherwise). in_flight: a re-download is queued.
+    other_artist is only worth a listen: same title, different artist credit.
+    Those are usually fine, so nothing counts or replaces them."""
     needs = conn.execute(
         "SELECT id, artist, title, album, slskd_error, slskd_tried_users FROM tracks"
         " WHERE slskd_state='needs_search' ORDER BY id DESC"
@@ -4409,17 +4458,19 @@ def _attention_items(conn) -> dict:
     low = conn.execute(
         "SELECT id, artist, title, album, path, acoustid_score, acoustid_title, acoustid_artist"
         " FROM library_index"
-        " WHERE acoustid_score IS NOT NULL AND acoustid_score >= 0 AND acoustid_score < 0.5"
+        " WHERE (acoustid_score >= 0 AND acoustid_score < 0.5 OR acoustid_score=?)"
         " AND path NOT IN (SELECT path FROM bad_flags)"
         " AND path NOT IN (SELECT path FROM ok_flags)"
-        " ORDER BY acoustid_score"
+        " ORDER BY acoustid_score, artist, album, title", (AID_OTHER_ARTIST,)
     ).fetchall()
     replacing = {r["replace_path"] for r in conn.execute(
         "SELECT replace_path FROM tracks WHERE replace_path IS NOT NULL"
         " AND IFNULL(slskd_state, 'pending') NOT IN ('completed', 'failed')")}
     flagged, low = ([{**dict(r), "in_flight": r["path"] in replacing} for r in rows]
                     for rows in (flagged, low))
-    return {"needs": needs, "flagged": flagged, "low": low}
+    return {"needs": needs, "flagged": flagged,
+            "low": [t for t in low if t["acoustid_score"] >= 0],
+            "other_artist": [t for t in low if t["acoustid_score"] < 0]}
 
 
 @app.route("/")
@@ -5108,6 +5159,8 @@ def stats_page():
         s = r["acoustid_score"]
         if s is None:
             aid["unchecked"] += 1
+        elif s == AID_OTHER_ARTIST:
+            aid["uncertain"] += 1
         elif s < 0:
             aid["unknown"] += 1
         elif s < 0.5:
