@@ -2636,7 +2636,6 @@ def _build_playlist_entries(conn, job_id: int, playlist_name: str, source_url: s
 
     # Build library lookups: keyed by normalised values
     lib_with_path = [e for e in lib_all if e["path"]]
-    lib_by_key: dict[tuple[str, str], dict] = {}
     lib_by_title: dict[str, list[dict]] = {}
     lib_by_stripped: dict[str, list[dict]] = {}  # version-suffix-stripped title
     for e in lib_with_path:
@@ -2645,7 +2644,6 @@ def _build_playlist_entries(conn, job_id: int, playlist_name: str, source_url: s
         if not nt:
             continue
         entry = {"path": e["path"], "artist": e["artist"], "title": e["title"], "_na": na, "_nt": nt}
-        lib_by_key.setdefault((na, nt), entry)
         lib_by_title.setdefault(nt, []).append(entry)
         lib_by_stripped.setdefault(_strip_version_tail(nt), []).append(entry)
 
@@ -2665,7 +2663,7 @@ def _build_playlist_entries(conn, job_id: int, playlist_name: str, source_url: s
                 stem = re.sub(r"^\d+\s*[-\.]\s*", "", f.stem)  # strip leading track number
                 _fs_files.append((_norm(stem), _norm(str(f.relative_to(music_root).parent)), str(f)))
 
-    def _fs_lookup(artist_n: str, title_n: str) -> str | None:
+    def _fs_lookup(artist_n: str, title_n: str, need_artist: bool = False) -> str | None:
         _build_fs()
         if not title_n:
             return None
@@ -2673,6 +2671,8 @@ def _build_playlist_entries(conn, job_id: int, playlist_name: str, source_url: s
         for fn, parent, path in _fs_files:
             if title_n in fn and (not artist_n or artist_n in fn or artist_n in parent):
                 return path
+        if need_artist:
+            return None
         # Strategy B: exact stem match (rescues compilations under folders like
         # "Various Artists/" where the track artist never appears in the path).
         # The old third strategy — bare title-substring with no artist check —
@@ -2681,6 +2681,11 @@ def _build_playlist_entries(conn, job_id: int, playlist_name: str, source_url: s
             if title_n == fn:
                 return path
         return None
+
+    def _on_disk(rows):
+        """The first that is a real file. Navidrome reports made-up paths, and
+        drops any playlist line it can't find without a word."""
+        return next((r for r in rows if os.path.isfile(r["path"])), None)
 
     # Downloads keyed for source-order lookup
     dl_by_key: dict[tuple[str, str], sqlite3.Row] = {}
@@ -2702,21 +2707,17 @@ def _build_playlist_entries(conn, job_id: int, playlist_name: str, source_url: s
         if not nt:
             continue
 
-        dlr = dl_by_key.get((na, nt)) or dl_by_key.get((na_first, nt))
+        dlr = _on_disk(r for r in (dl_by_key.get((na, nt)), dl_by_key.get((na_first, nt))) if r)
         if dlr:
             if dlr["path"] not in seen_paths:
                 merged.append({"path": dlr["path"], "artist": dlr["artist"], "title": dlr["title"]})
                 seen_paths.add(dlr["path"])
             continue
 
-        entry = lib_by_key.get((na, nt)) or lib_by_key.get((na_first, nt))
-
-        if not entry:
-            # Title exact, artist word-overlap (handles co-credits)
-            for cand in lib_by_title.get(nt, []):
-                if _artist_overlap(cand["_na"], na, na_first):
-                    entry = cand
-                    break
+        same_title = lib_by_title.get(nt, [])
+        close = [c for c in same_title if _artist_overlap(c["_na"], na, na_first)]   # handles co-credits
+        entry = (_on_disk(c for c in close if c["_na"] == na)
+                 or _on_disk(c for c in close if c["_na"] == na_first) or _on_disk(close))
 
         if not entry and len(nt) >= 5:
             # Version-suffix tolerance: "song x 2011 remaster" ↔ "song x".
@@ -2725,12 +2726,10 @@ def _build_playlist_entries(conn, job_id: int, playlist_name: str, source_url: s
             # ("runaway" pulled in "runaway baby", "the world" matched
             # "everybody wants to rule the world").
             snt = _strip_version_tail(nt)
-            for cand in lib_by_stripped.get(snt, []):
-                if cand["_nt"] == nt:
-                    continue  # exact title handled above
-                if (snt == nt or cand["_nt"] == snt) and _artist_overlap(cand["_na"], na, na_first):
-                    entry = cand
-                    break
+            entry = _on_disk(
+                c for c in lib_by_stripped.get(snt, [])
+                if c["_nt"] != nt   # exact title handled above
+                and (snt == nt or c["_nt"] == snt) and _artist_overlap(c["_na"], na, na_first))
 
         path: str | None = None
         from_fs = False
@@ -2738,7 +2737,9 @@ def _build_playlist_entries(conn, job_id: int, playlist_name: str, source_url: s
             path = entry["path"]
         else:
             # Final fallback: walk the filesystem
-            path = _fs_lookup(na_first or na, nt)
+            # A song that is in the library, only at an unknown path, must not
+            # be swapped for another artist's song of the same name.
+            path = _fs_lookup(na_first or na, nt, need_artist=bool(close))
             from_fs = path is not None
 
         if path and path not in seen_paths:
@@ -3176,9 +3177,10 @@ def _picks_candidates(conn, top: list[dict], suggested: list[dict]) -> tuple[lis
                 - min(r["play_count"] or 0, 20) / 5 + random.uniform(0, 4))
         why = ("You rated it highly, but haven't played it lately" if (r["user_rating"] or 0) >= 4 or r["starred"]
                else "In your library, and hardly played")
-        owned.append((rank, {"artist": r["artist"], "title": r["title"], "album": r["album"] or "", "why": why}))
+        owned.append((rank, {"artist": r["artist"], "title": r["title"], "album": r["album"] or "", "why": why,
+                             "path": r["path"] or ""}))
     owned.sort(key=lambda x: -x[0])
-    owned = limited((song for _, song in owned), 3, 45)
+    owned = limited((song for _, song in owned if os.path.isfile(song["path"])), 3, 45)
 
     def is_new(song):
         k = _norm_key(song["artist"], song["title"])
@@ -3453,6 +3455,12 @@ def scan_library() -> None:
             rows = resolved_rows
             if fixed:
                 logger.info(f"[library] Repaired {fixed} mismatched paths via filesystem")
+            lost = [r for r in rows if not os.path.isfile(r[3] or "")]
+            if lost:
+                logger.warning(
+                    f"[library] {len(lost)} songs have no known file, so playlists leave them out"
+                    f" (e.g. {', '.join(repr(r[1]) for r in lost[:5])}). To fix it, turn on Report Real Path"
+                    " for slskdsync in Navidrome under Settings > Players, then rescan.")
 
         conn = get_conn()
         existing = conn.execute("SELECT COUNT(*) FROM library_index").fetchone()[0]
@@ -4422,8 +4430,10 @@ def _resolve_path(stored: str, artist: str = "", title: str = "",
       1. Exact path as stored.
       2. Unicode NFC / NFD normalization of the stored path.
       3. Normalized fuzzy match against the filesystem index: the title must
-         appear in the filename, and the artist (if known) somewhere in the path;
-         album presence breaks ties between multiple candidates.
+         appear in the filename, and the artist (if known) somewhere in the path.
+         A cast album is filed under its composer but credited to the singer,
+         so the exact title in the right album folder will do as well.
+         Album, exact title and file type break ties between candidates.
     """
     import unicodedata
     p = Path(stored)
@@ -4445,9 +4455,13 @@ def _resolve_path(stored: str, artist: str = "", title: str = "",
     candidates = []
     for stem_sig, dir_sig, full_sig, fpath in fs_index:
         # Title must be in the filename; artist (if known) anywhere in the path.
-        if nt in stem_sig and (not na or na in full_sig):
-            score = (1 if na and na in full_sig else 0) + (1 if nal and nal in dir_sig else 0)
-            candidates.append((score, fpath))
+        if nt not in stem_sig:
+            continue
+        exact = nt in (stem_sig, stem_sig.lstrip("0123456789"))
+        in_album = bool(nal and nal in dir_sig)
+        if not na or na in full_sig or (exact and in_album):
+            candidates.append((((1 if na and na in full_sig else 0) + in_album, exact,
+                                fpath.suffix.lower() == p.suffix.lower()), fpath))
     if not candidates:
         return None
     candidates.sort(key=lambda c: c[0], reverse=True)
