@@ -9,13 +9,15 @@ import shutil
 import logging
 import base64
 import hashlib
+import random
+import itertools
 import collections
 import unicodedata
 import subprocess
 from datetime import datetime, timedelta
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import mutagen
 import mutagen.flac
@@ -210,6 +212,21 @@ def init_db():
             path TEXT PRIMARY KEY,
             marked_at TEXT DEFAULT (datetime('now'))
         );
+        CREATE TABLE IF NOT EXISTS dislikes (
+            artist_key TEXT NOT NULL,
+            title_key TEXT NOT NULL,
+            artist TEXT,
+            title TEXT,
+            PRIMARY KEY (artist_key, title_key)
+        );
+        CREATE TABLE IF NOT EXISTS picks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            batch TEXT NOT NULL,
+            artist TEXT,
+            title TEXT,
+            owned INTEGER,
+            reason TEXT
+        );
         CREATE TABLE IF NOT EXISTS heal_attempts (
             path TEXT PRIMARY KEY,
             attempts INTEGER NOT NULL DEFAULT 0,
@@ -261,6 +278,9 @@ def init_db():
         ("path", "TEXT"),
         ("user_rating", "INTEGER DEFAULT NULL"),
         ("cover_art_id", "TEXT DEFAULT NULL"),
+        ("play_count", "INTEGER DEFAULT NULL"),
+        ("last_played", "TEXT DEFAULT NULL"),
+        ("starred", "INTEGER DEFAULT NULL"),
         ("acoustid_score", "REAL DEFAULT NULL"),
         # What the fingerprint actually matched. verify() knew this all along
         # but only logged it, so a mismatched file showed a red badge with no
@@ -305,6 +325,8 @@ def init_db():
         "last_library_scan": "",
         "self_heal": "0",
         "last_self_heal": "",
+        "picks_weekly": "0",
+        "last_picks": "",
         "listenbrainz_username": "",
         "ollama_url": "",
         "ollama_model": "gpt-oss:20b",
@@ -2489,7 +2511,7 @@ def run_worker(stop_event: threading.Event):
         # silently stopped all downloads until the process restarted. Separate
         # try blocks also stop one failing step from skipping the others.
         for step in (_worker_tick, _maybe_scan, _maybe_sync_playlists, _maybe_backup,
-                     _maybe_self_heal):
+                     _maybe_self_heal, _maybe_make_picks):
             try:
                 step()
             except Exception as ex:
@@ -2965,9 +2987,12 @@ def _sync_one_playlist(job_id: int, playlist_name: str, source_url: str,
     # Queue songs we've never downloaded and don't already own
     existing = {((r["artist"] or "").lower().strip(), (r["title"] or "").lower().strip())
                 for r in conn.execute("SELECT artist, title FROM tracks").fetchall()}
+    disliked = _disliked_keys(conn)
     new = [t for t in fetched
            if ((t.artist or "").lower().strip(), (t.title or "").lower().strip()) not in existing
-           and not _already_in_library(conn, t.artist, t.title)]
+           and not _already_in_library(conn, t.artist, t.title)
+           # Rated 1-2 stars and then deleted: don't fetch it back every night.
+           and _norm_key(t.artist, t.title) not in disliked]
     for t in new:
         conn.execute(
             "INSERT INTO tracks(job_id, artist, album, title, track_number, source_id, cover_url, duration)"
@@ -2986,6 +3011,314 @@ def _sync_one_playlist(job_id: int, playlist_name: str, source_url: str,
     return {"new": len(new), "total": len(fetched)}
 
 
+# ---------------------------------------------------------------------------
+# Picked for You: a weekly playlist from listening history and ratings
+# ---------------------------------------------------------------------------
+
+PICKS_NAME = "Picked for You"
+PICKS_TOTAL, PICKS_NEW = 30, 15
+_PICKS_REST_DAYS = 56     # a pick isn't suggested again for this long
+_picks_state: dict = {"running": False, "ok": True, "message": ""}
+_picks_lock = threading.Lock()
+
+_PICKS_SYSTEM = (
+    "You choose songs for one person's weekly playlist. You get their taste and two numbered lists: "
+    "A songs are already in their library, B songs are new to them. "
+    "Pick the songs they are most likely to enjoy, with variety in artists. Avoid anything close to what they dislike. "
+    "Only use ids from the lists. For each pick give a reason of at most 12 words that names what in their "
+    "taste it fits; never invent facts. "
+    "In ideas, you may add up to 5 other real, released songs that are in neither list."
+)
+_PICKS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "picks": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}, "reason": {"type": "string"}},
+            "required": ["id", "reason"]}},
+        "ideas": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"artist": {"type": "string"}, "title": {"type": "string"},
+                           "reason": {"type": "string"}},
+            "required": ["artist", "title", "reason"]}},
+    },
+    "required": ["picks", "ideas"],
+}
+
+
+def _disliked_keys(conn) -> set:
+    return {(r["artist_key"], r["title_key"]) for r in conn.execute("SELECT * FROM dislikes")}
+
+
+def _sync_dislikes(conn) -> None:
+    """Remember songs rated 1-2 stars by name, so they stay unwanted after the
+    file (and Navidrome's rating with it) is deleted. Rating a song that's still
+    in the library up again takes it back. The caller commits."""
+    low, present = {}, set()
+    for r in conn.execute("SELECT artist, title, user_rating FROM library_index"):
+        k = _norm_key(r["artist"], r["title"])
+        if not k[1]:
+            continue
+        present.add(k)
+        if r["user_rating"] in (1, 2):
+            low[k] = (r["artist"], r["title"])
+    conn.executemany("DELETE FROM dislikes WHERE artist_key=? AND title_key=?", list(present - low.keys()))
+    conn.executemany("INSERT OR REPLACE INTO dislikes VALUES(?,?,?,?)", [(*k, *v) for k, v in low.items()])
+
+
+def _picks_job(conn):
+    return conn.execute("SELECT * FROM import_jobs WHERE source='picks' ORDER BY id DESC LIMIT 1").fetchone()
+
+
+def _drop_disliked_picks() -> None:
+    """Take songs rated 1-2 stars out of the current picks playlist."""
+    conn = get_conn()
+    job = _picks_job(conn)
+    if job:
+        disliked = _disliked_keys(conn)
+        drop = [(r["id"],) for r in conn.execute(
+                    "SELECT id, artist, title FROM playlist_tracks WHERE job_id=?", (job["id"],))
+                if _norm_key(r["artist"], r["title"]) in disliked]
+        conn.executemany("DELETE FROM playlist_tracks WHERE id=?", drop)
+        conn.commit()
+    conn.close()
+    if job and drop:
+        logger.info(f"[picks] Dropped {len(drop)} disliked song(s) from '{job['playlist_name']}'")
+        write_playlist_m3u(job["id"], job["playlist_name"])
+
+
+def _picks_candidates(conn, top: list[dict], suggested: list[dict]) -> tuple[list, list, dict, Callable]:
+    """(owned, new, taste, is_new): ranked candidates of each kind, what to tell
+    the LLM about the listener, and the test a new song has to pass."""
+    ok = {r["path"] for r in conn.execute("SELECT path FROM ok_flags")}
+    bad = {r["path"] for r in conn.execute("SELECT path FROM bad_flags")}
+    recent = {_norm_key(r["artist"], r["title"]) for r in conn.execute(
+        "SELECT artist, title FROM picks WHERE batch > datetime('now', ?)", (f"-{_PICKS_REST_DAYS} days",))}
+    disliked = _disliked_keys(conn)
+    queued = {_norm_key(r["artist"], r["title"]) for r in conn.execute(
+        "SELECT artist, title FROM tracks WHERE slskd_state != 'completed'"
+        " AND job_id NOT IN (SELECT id FROM import_jobs WHERE source='picks')")}
+    library = conn.execute("SELECT * FROM library_index").fetchall()
+    top_keys = {_norm_key(t["artist"], t["title"]) for t in top}
+
+    names: dict[str, str] = {}
+    weight: dict[str, float] = {}
+    def credit(artist, points):
+        k = _norm_key(artist, "")[0]
+        if k:
+            names.setdefault(k, artist)
+            weight[k] = weight.get(k, 0) + points
+    for t in top:
+        credit(t["artist"], 1)
+    for r in library:
+        # 3 stars is a rest, not a verdict: it neither helps nor hurts the artist.
+        credit(r["artist"], {5: 3, 4: 2, 2: -2, 1: -3}.get(r["user_rating"], 0)
+               + (2 if r["starred"] else 0) + min(r["play_count"] or 0, 10) / 10)
+    # Dislikes whose file is gone no longer show up in the library above.
+    in_library = {_norm_key(r["artist"], r["title"]) for r in library}
+    for r in conn.execute("SELECT * FROM dislikes").fetchall():
+        if (r["artist_key"], r["title_key"]) not in in_library:
+            credit(r["artist"], -2)
+
+    def limited(songs, per_artist, limit):
+        seen, count, out = set(), {}, []
+        for song in songs:
+            k = _norm_key(song["artist"], song["title"])
+            if not all(k) or k in seen or count.get(k[0], 0) >= per_artist:
+                continue
+            seen.add(k)
+            count[k[0]] = count.get(k[0], 0) + 1
+            out.append(song)
+            if len(out) == limit:
+                break
+        return out
+
+    month_ago = (datetime.utcnow() - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
+    owned = []
+    for r in library:
+        k, score = _norm_key(r["artist"], r["title"]), r["acoustid_score"]
+        if (r["user_rating"] in (1, 2, 3) or k in disliked or k in recent or k in top_keys
+                or (r["last_played"] or "") > month_ago or r["path"] in bad
+                or (score is not None and 0 <= score < 0.5 and r["path"] not in ok)):
+            continue
+        rank = (min(weight.get(k[0], 0), 10) + (r["user_rating"] or 0) / 2 + (2 if r["starred"] else 0)
+                - min(r["play_count"] or 0, 20) / 5 + random.uniform(0, 4))
+        why = ("You rated it highly, but haven't played it lately" if (r["user_rating"] or 0) >= 4 or r["starred"]
+               else "In your library, and hardly played")
+        owned.append((rank, {"artist": r["artist"], "title": r["title"], "album": r["album"] or "", "why": why}))
+    owned.sort(key=lambda x: -x[0])
+    owned = limited((song for _, song in owned), 3, 45)
+
+    def is_new(song):
+        k = _norm_key(song["artist"], song["title"])
+        return (all(k) and k not in disliked and k not in recent and k not in queued and weight.get(k[0], 0) >= 0
+                and not _already_in_library(conn, song["artist"], song["title"]))
+    new = limited(({**song, "why": "Popular with ListenBrainz listeners like you"}
+                   for song in suggested if is_new(song)), 2, 45)
+
+    ranked = sorted(weight, key=weight.get, reverse=True)
+    def sample(rows, n):
+        rows = [f"{r['artist']} - {r['title']}" for r in rows]
+        return random.sample(rows, min(n, len(rows)))
+    taste = {
+        "artists": [names[k] for k in ranked[:25] if weight[k] > 0],
+        "top": [f"{t['artist']} - {t['title']}" for t in top[:20]],
+        "liked": sample([r for r in library if (r["user_rating"] or 0) >= 4 or r["starred"]], 25),
+        "disliked": sample(conn.execute("SELECT * FROM dislikes").fetchall(), 25),
+    }
+    return owned, new, taste, is_new
+
+
+def _picks_ask_llm(owned: list, new: list, taste: dict) -> tuple[list, list, list]:
+    """Let the LLM choose. Returns (owned picks, new picks, its own unverified
+    ideas), each song with the LLM's reason. Raises if Ollama fails."""
+    by_id = {**{f"A{i}": c for i, c in enumerate(owned, 1)}, **{f"B{i}": c for i, c in enumerate(new, 1)}}
+    def lines(prefix):
+        return "\n".join(f"{i}. {c['artist']} - {c['title']}" for i, c in by_id.items() if i[0] == prefix) or "(none)"
+    user = (f"Favourite artists: {', '.join(taste['artists']) or 'unknown'}\n"
+            f"Played most this month: {'; '.join(taste['top']) or 'unknown'}\n"
+            f"Rated 4-5 stars or hearted: {'; '.join(taste['liked']) or 'none yet'}\n"
+            f"Rated 1-2 stars (dislikes): {'; '.join(taste['disliked']) or 'none yet'}\n\n"
+            f"A - in their library:\n{lines('A')}\n\nB - new to them:\n{lines('B')}\n\n"
+            f"Pick {PICKS_TOTAL - PICKS_NEW} from A and {PICKS_NEW} from B.")
+    data = _ollama_json(_PICKS_SYSTEM, user, _PICKS_SCHEMA, timeout=600)
+    chosen: dict[str, dict] = {}
+    for p in data.get("picks") or []:
+        pid = str(p.get("id") or "").strip().rstrip(".").upper() if isinstance(p, dict) else ""
+        if pid in by_id:
+            chosen.setdefault(pid, {**by_id[pid], "why": str(p.get("reason") or "").strip()[:160] or by_id[pid]["why"]})
+    if not chosen:
+        raise ValueError("it picked nothing from the lists")
+    return ([c for i, c in chosen.items() if i[0] == "A"], [c for i, c in chosen.items() if i[0] == "B"],
+            [i for i in data.get("ideas") or [] if isinstance(i, dict)])
+
+
+def _picks_check_ideas(ideas: list, is_new) -> list[dict]:
+    """The LLM's own suggestions that really exist, at most 3."""
+    out = []
+    for idea in ideas[:5]:
+        artist, title = str(idea.get("artist") or ""), str(idea.get("title") or "")
+        key = _norm_key(artist, title)
+        if not all(key):
+            continue
+        hit = next((h for h in _deezer.search_tracks(f"{artist} {title}", 5)
+                    if _norm_key(h["artist"], h["title"]) == key), None)
+        if hit and is_new(hit):
+            out.append({**hit, "why": str(idea.get("reason") or "").strip()[:160] or "Suggested by the AI"})
+    return out[:3]
+
+
+def make_picks() -> dict:
+    """Build this week's playlist and queue its new songs."""
+    scan_library()   # ratings, hearts and play counts as they are now
+    username = get_setting("listenbrainz_username").strip()
+    top, suggested, notes = [], [], []
+    if username:
+        top = _listenbrainz_client.get_recommendations(username, limit=50)
+        recs, _ = _listenbrainz_client.get_cf_recommendations(username, limit=100)
+        fresh = _listenbrainz_client.get_weekly_playlists(username, limit=50)["exploration"]
+        suggested = [s for pair in itertools.zip_longest(fresh, recs) for s in pair if s]
+    if not suggested:
+        notes.append("ListenBrainz had no new songs to suggest")
+
+    conn = get_conn()
+    owned, new, taste, is_new = _picks_candidates(conn, top, suggested)
+    owned_picks, new_picks = [], []
+    if _ollama_base() and (owned or new):
+        try:
+            owned_picks, new_picks, ideas = _picks_ask_llm(owned, new, taste)
+            new_picks = _picks_check_ideas(ideas, is_new) + new_picks
+        except Exception as ex:
+            logger.warning(f"[picks] AI choice failed, using the ranked list: {ex}")
+            notes.append("the AI couldn't be reached, so these are ranked without it")
+
+    def fill(picks, pool):
+        seen, out = set(), []
+        for song in picks + pool:
+            k = _norm_key(song["artist"], song["title"])
+            if k not in seen:
+                seen.add(k)
+                out.append(song)
+        return out
+    owned, new = fill(owned_picks, owned), fill(new_picks, new)
+    # Short on one kind: make up the number with the other.
+    n_new = min(len(new), max(PICKS_NEW, PICKS_TOTAL - len(owned)))
+    new, owned = new[:n_new], owned[:PICKS_TOTAL - n_new]
+    songs = [{**s, "owned": o} for pair in itertools.zip_longest(owned, new)
+             for s, o in zip(pair, (1, 0)) if s]
+    if not songs:
+        conn.close()
+        return {"ok": False, "message": "Nothing to pick from yet"
+                                        + (f": {notes[0]}" if notes else "")}
+
+    job = _picks_job(conn)
+    if job:
+        job_id, name = job["id"], job["playlist_name"]
+    else:
+        name = PICKS_NAME
+        job_id = conn.execute(
+            "INSERT INTO import_jobs(source,source_type,source_url,nav_playlist,status,playlist_name)"
+            " VALUES('picks','playlist','/picks',0,'queued',?)", (name,)).lastrowid
+    # The queue only holds this week's songs. download_history remembers the rest.
+    dropped = conn.execute("SELECT * FROM tracks WHERE job_id=?", (job_id,)).fetchall()
+    conn.execute("DELETE FROM tracks WHERE job_id=?", (job_id,))
+    conn.execute("DELETE FROM playlist_tracks WHERE job_id=?", (job_id,))
+    batch = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    for n, song in enumerate(songs, 1):
+        row = (job_id, song["artist"], song["title"], song.get("album") or "", n)
+        conn.execute("INSERT INTO playlist_tracks(job_id,artist,title,album,track_number) VALUES(?,?,?,?,?)", row)
+        conn.execute("INSERT INTO picks(batch,artist,title,owned,reason) VALUES(?,?,?,?,?)",
+                     (batch, song["artist"], song["title"], song["owned"], song["why"]))
+        if not song["owned"]:
+            conn.execute("INSERT INTO tracks(job_id,artist,title,album,track_number,cover_url,duration)"
+                         " VALUES(?,?,?,?,0,?,?)", (*row[:4], song.get("cover") or "", _secs(song.get("duration"))))
+    conn.execute("UPDATE import_jobs SET last_synced_at=datetime('now'), last_sync_new=? WHERE id=?",
+                 (len(new), job_id))
+    conn.commit()
+    conn.close()
+    _cancel_queue_rows(dropped)
+    write_playlist_m3u(job_id, name)
+    message = f"{len(songs)} songs picked, {len(new)} of them new"
+    if notes:
+        message += " (" + "; ".join(notes) + ")"
+    logger.info(f"[picks] {message}")
+    return {"ok": True, "message": message}
+
+
+def _start_picks() -> bool:
+    """Make the playlist in the background. False if that's already happening."""
+    with _picks_lock:
+        if _picks_state["running"]:
+            return False
+        _picks_state.update(running=True, message="")
+    now = datetime.utcnow()
+    set_setting("last_picks", now.isoformat(timespec="seconds"))
+
+    def run():
+        try:
+            res = make_picks()
+        except Exception as ex:
+            logger.exception("[picks] Failed")
+            res = {"ok": False, "message": f"Could not make the playlist: {ex}"}
+        if not res["ok"]:   # try again tomorrow rather than next week
+            set_setting("last_picks", (now - timedelta(days=6)).isoformat(timespec="seconds"))
+        with _picks_lock:
+            _picks_state.update(running=False, **res)
+    threading.Thread(target=run, daemon=True).start()
+    return True
+
+
+def _maybe_make_picks() -> None:
+    if get_setting("picks_weekly") != "1":
+        return
+    try:
+        if datetime.utcnow() - datetime.fromisoformat(get_setting("last_picks")) < timedelta(days=7):
+            return
+    except ValueError:
+        pass
+    _start_picks()
+
+
 def scan_library() -> None:
     """Index the music library into library_index for dedup checks.
     Uses Navidrome's Subsonic API if configured, falls back to filesystem walk."""
@@ -3000,7 +3333,7 @@ def scan_library() -> None:
     # Write timestamp before we start so even a failed scan resets the 24h cooldown.
     set_setting("last_library_scan", datetime.utcnow().isoformat(timespec="seconds"))
 
-    # (artist, title, album, path, user_rating, cover_art_id, added)
+    # (artist, title, album, path, user_rating, cover_art_id, added, (plays, last played, starred))
     rows: list[tuple] = []
     source = "unknown"
     # A scan that couldn't finish must not replace the index: it's rebuilt by
@@ -3038,7 +3371,9 @@ def scan_library() -> None:
                         # the honest "date added".
                         created = (s.get("created") or "")[:19].replace("T", " ")
                         rows.append((s.get("artist", ""), s.get("title", ""), s.get("album", ""), nav_path,
-                                     s.get("userRating"), s.get("coverArt"), created or None))
+                                     s.get("userRating"), s.get("coverArt"), created or None,
+                                     (s.get("playCount"), (s.get("played") or "")[:19].replace("T", " ") or None,
+                                      int(bool(s.get("starred"))))))
                     if len(songs) < 500:
                         break
                     offset += 500
@@ -3063,7 +3398,7 @@ def scan_library() -> None:
                         added = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(f.stat().st_mtime))
                     except OSError:
                         added = None
-                    rows.append((artist, title, album, str(f), None, None, added))
+                    rows.append((artist, title, album, str(f), None, None, added, (None, None, None)))
             else:
                 incomplete = f"library path {music_path} does not exist"
             source = "filesystem"
@@ -3078,12 +3413,12 @@ def scan_library() -> None:
             fs_index = _build_fs_index(music_root)
             fixed = 0
             resolved_rows = []
-            for a, t, al, p, ur, ca, added in rows:
+            for a, t, al, p, ur, ca, added, use in rows:
                 rp = _resolve_path(p or "", a or "", t or "", al or "", fs_index)
                 if rp is not None and str(rp) != p:
                     fixed += 1
                     p = str(rp)
-                resolved_rows.append((a, t, al, p, ur, ca, added))
+                resolved_rows.append((a, t, al, p, ur, ca, added, use))
             rows = resolved_rows
             if fixed:
                 logger.info(f"[library] Repaired {fixed} mismatched paths via filesystem")
@@ -3101,8 +3436,8 @@ def scan_library() -> None:
         # isn't re-read from the source: AcoustID results (app-generated), the
         # row id (so a page loaded before the scan doesn't verify or describe
         # a different file under a reused id) and the date the file was first
-        # indexed (so "Recently added" means something). user_rating and
-        # cover_art_id come from Navidrome each scan.
+        # indexed (so "Recently added" means something). Ratings, hearts, play
+        # counts and cover_art_id come from Navidrome each scan.
         prev = {
             r["path"]: r
             for r in conn.execute(
@@ -3112,12 +3447,12 @@ def scan_library() -> None:
         }
         now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
         keep_id, new_rows, seen = [], [], set()
-        for a, t, al, p, ur, ca, added in rows:
+        for a, t, al, p, ur, ca, added, use in rows:
             old = prev.get(p)
             vals = (a, t, al, source, p, ur, ca,
                     added or (old["indexed_at"] if old else None) or now,
                     *((old["acoustid_score"], old["acoustid_title"], old["acoustid_artist"])
-                      if old else (None, None, None)))
+                      if old else (None, None, None)), *use)
             if old and p not in seen:
                 keep_id.append((old["id"], *vals))
             else:
@@ -3128,13 +3463,16 @@ def scan_library() -> None:
         # id that a later kept row still needs.
         conn.executemany(
             "INSERT INTO library_index(id, artist, title, album, source, path, user_rating,"
-            " cover_art_id, indexed_at, acoustid_score, acoustid_title, acoustid_artist)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            " cover_art_id, indexed_at, acoustid_score, acoustid_title, acoustid_artist,"
+            " play_count, last_played, starred)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             keep_id + new_rows,
         )
         kept = sum(1 for r in keep_id if r[9] is not None)
         if kept:
             logger.info(f"[library] Preserved {kept} AcoustID scores across rescan")
+        if source == "navidrome":
+            _sync_dislikes(conn)
         conn.commit()
         conn.close()
         with _scan_state_lock:
@@ -3143,6 +3481,7 @@ def scan_library() -> None:
                 "source": source, "last_at": datetime.utcnow().isoformat(timespec="seconds"),
             })
         logger.info(f"[library] Indexed {len(rows)} tracks from {source}")
+        _drop_disliked_picks()
     except Exception as ex:
         logger.error(f"[library] Scan failed: {ex}")
         with _scan_state_lock:
@@ -4447,7 +4786,10 @@ def _attention_items(conn) -> dict:
     Those are usually fine, so nothing counts or replaces them."""
     needs = conn.execute(
         "SELECT id, artist, title, album, slskd_error, slskd_tried_users FROM tracks"
-        " WHERE slskd_state='needs_search' ORDER BY id DESC"
+        " WHERE slskd_state='needs_search'"
+        # A weekly pick that can't be found is replaced next week, not the user's job.
+        " AND job_id NOT IN (SELECT id FROM import_jobs WHERE source='picks')"
+        " ORDER BY id DESC"
     ).fetchall()
     flagged = conn.execute(
         "SELECT b.path, COALESCE(l.artist, b.artist) AS artist,"
@@ -4641,6 +4983,7 @@ def _playlist_files(conn, job_id: int) -> list[dict]:
     """The library files behind a playlist's songs, and why each is there:
       downloaded — this playlist fetched it (or it's a re-download of one it did)
       also_in    — (id, name) of another import with the same song, else None
+      liked      — hearted, or rated 3 stars or more in Navidrome
     Only exact paths from the database count; the M3U builder's filename
     guessing is fine for a playlist entry but not for deciding what to delete."""
     def key(r):
@@ -4661,7 +5004,8 @@ def _playlist_files(conn, job_id: int) -> list[dict]:
         "SELECT artist, title FROM playlist_tracks WHERE job_id=?"
         " UNION SELECT artist, title FROM tracks WHERE job_id=?", (job_id, job_id))}
     wanted = {k for k in wanted if k[1]}
-    indexed = [r for r in conn.execute("SELECT path, artist, title FROM library_index WHERE path != ''")
+    indexed = [r for r in conn.execute("SELECT path, artist, title, user_rating, starred"
+                                       " FROM library_index WHERE path != ''")
                if r["path"] in own_paths or key(r) in wanted]
 
     find_other = _other_playlist_finder(conn, job_id)
@@ -4671,10 +5015,13 @@ def _playlist_files(conn, job_id: int) -> list[dict]:
         if err:
             continue   # gone already, or not ours to touch
         f = files.setdefault(p, {"file": p, "path": str(p), "stored": set(), "artist": r["artist"] or "",
-                                 "title": r["title"] or "", "downloaded": False, "also_in": None})
+                                 "title": r["title"] or "", "downloaded": False, "also_in": None,
+                                 "liked": False})
         f["stored"].update((r["path"], str(p)))
         f["downloaded"] = f["downloaded"] or r["path"] in own_paths
         f["also_in"] = f["also_in"] or find_other(r["artist"], r["title"])
+        if "starred" in r.keys():
+            f["liked"] = f["liked"] or bool(r["starred"]) or (r["user_rating"] or 0) >= 3
     return sorted(files.values(), key=lambda f: (f["artist"].lower(), f["title"].lower()))
 
 
@@ -4688,9 +5035,37 @@ def api_playlist_files(job_id):
     files = _playlist_files(conn, job_id)
     conn.close()
     return jsonify({"ok": True, "files": [
-        {"path": f["path"], "artist": f["artist"], "title": f["title"], "downloaded": f["downloaded"],
+        {"path": f["path"], "artist": f["artist"], "title": f["title"], "downloaded": f["downloaded"], "liked": f["liked"],
          "also_in": f["also_in"][1] if f["also_in"] else None, "size": f["file"].stat().st_size}
         for f in files]})
+
+
+def _delete_library_files(conn, files: list[dict]) -> tuple[list, list, list]:
+    """Delete files (dicts of `file`, `path` and `stored`, every spelling of the
+    path in the database) and all trace of them. The caller commits.
+    Returns (deleted, errors, queue rows whose search or transfer needs cancelling)."""
+    gone, errors = [], []
+    for f in files:
+        try:
+            f["file"].unlink()
+            gone.append(f)
+            logger.info(f"[library] Deleted {f['path']}")
+        except OSError as ex:
+            errors.append(ex)
+            logger.warning(f"[library] Could not delete {f['path']}: {ex}")
+    for parent in {f["file"].parent for f in gone}:
+        _prune_empty_parents(parent)
+
+    dropped = []
+    for path in {p for f in gone for p in f["stored"]}:
+        for table in ("library_index", "bad_flags", "ok_flags", "heal_attempts"):
+            conn.execute(f"DELETE FROM {table} WHERE path=?", (path,))
+        # Whoever queued them: a finished row would make the song look owned,
+        # and a pending replacement would bring it back.
+        dropped += conn.execute("SELECT * FROM tracks WHERE local_path=? OR (replace_path=?"
+                                " AND slskd_state != 'completed')", (path, path)).fetchall()
+    conn.executemany("DELETE FROM tracks WHERE id=?", [(t["id"],) for t in dropped])
+    return gone, errors, dropped
 
 
 @app.route("/api/playlists/<int:job_id>/remove", methods=["POST"])
@@ -4710,29 +5085,8 @@ def api_playlist_remove(job_id):
     name = (job["playlist_name"] or "").strip()
 
     files = _playlist_files(conn, job_id)
-    gone, errors = [], []
-    for f in files:
-        if f["path"] not in chosen or f["also_in"]:
-            continue
-        try:
-            f["file"].unlink()
-            gone.append(f)
-            logger.info(f"[playlist] Deleted {f['path']}")
-        except OSError as ex:
-            errors.append(ex)
-            logger.warning(f"[playlist] Could not delete {f['path']}: {ex}")
-    for parent in {f["file"].parent for f in gone}:
-        _prune_empty_parents(parent)
-
-    dropped = []   # queue rows whose search or transfer needs cancelling
-    for path in {p for f in gone for p in f["stored"]}:
-        for table in ("library_index", "bad_flags", "ok_flags", "heal_attempts"):
-            conn.execute(f"DELETE FROM {table} WHERE path=?", (path,))
-        # Whoever queued them: a finished row would make the song look owned,
-        # and a pending replacement would bring it back.
-        dropped += conn.execute("SELECT * FROM tracks WHERE local_path=? OR (replace_path=?"
-                                " AND slskd_state != 'completed')", (path, path)).fetchall()
-    conn.executemany("DELETE FROM tracks WHERE id=?", [(t["id"],) for t in dropped])
+    gone, errors, dropped = _delete_library_files(
+        conn, [f for f in files if f["path"] in chosen and not f["also_in"]])
 
     if not errors:
         # Songs another playlist has are its now, including ones still queued:
@@ -4771,12 +5125,14 @@ def api_playlist_remove(job_id):
         return jsonify({"ok": False, "deleted": len(gone),
                         "error": f"Deleted {len(gone)}, but {len(errors)} could not be deleted"
                                  f" ({errors[0].strerror or errors[0]}). The playlist was kept."}), 500
+    if job["source"] == "picks":
+        set_setting("picks_weekly", "0")   # or it would be back next week
     logger.info(f"[playlist] Removed job {job_id} '{name or job['source_url']}', deleted {len(gone)} file(s)")
     return jsonify({"ok": True, "deleted": len(gone)})
 
 
-def _after_playlist_remove(dropped: list, album_search_id: str, name: str) -> None:
-    """The slow half of removing a playlist: slskd, the M3U and Navidrome."""
+def _cancel_queue_rows(dropped: list, album_search_id: str = "") -> None:
+    """Stop the slskd searches and transfers of queue rows that were deleted."""
     try:
         slskd = SlskdClient()
         for t in dropped:
@@ -4788,6 +5144,11 @@ def _after_playlist_remove(dropped: list, album_search_id: str, name: str) -> No
             slskd.cancel_search(album_search_id)
     except Exception as ex:
         logger.warning(f"[playlist] Could not cancel transfers: {ex}")
+
+
+def _after_playlist_remove(dropped: list, album_search_id: str, name: str) -> None:
+    """The slow half of removing a playlist: slskd, the M3U and Navidrome."""
+    _cancel_queue_rows(dropped, album_search_id)
     try:
         if name:
             m3u = _m3u_path_for(name)
@@ -5302,6 +5663,75 @@ def discover():
                            apple_configured=apple_configured,
                            lb_username=lb_username,
                            title="Discover")
+
+
+def _disliked_files(conn) -> list[dict]:
+    """Library files rated 1-2 stars, as of the last scan."""
+    out = []
+    for r in conn.execute("SELECT path, artist, title, album, user_rating FROM library_index"
+                          " WHERE user_rating IN (1, 2) ORDER BY lower(artist), lower(title)"):
+        p, err = _library_file(r["path"])
+        if not err:
+            out.append({**dict(r), "file": p, "stored": {r["path"], str(p)}, "size": p.stat().st_size})
+    return out
+
+
+@app.route("/picks")
+def picks_page():
+    conn = get_conn()
+    picks = [dict(r) for r in conn.execute(
+        "SELECT * FROM picks WHERE batch=(SELECT MAX(batch) FROM picks) ORDER BY id")]
+    job = _picks_job(conn)
+    library = {_norm_key(r["artist"], r["title"]) for r in conn.execute("SELECT artist, title FROM library_index")}
+    disliked = _disliked_keys(conn)
+    states = {_norm_key(r["artist"], r["title"]): r["slskd_state"] for r in conn.execute(
+        "SELECT artist, title, slskd_state FROM tracks WHERE job_id=?", (job["id"] if job else 0,))}
+    for p in picks:
+        k = _norm_key(p["artist"], p["title"])
+        p["state"] = ("disliked" if k in disliked else "ready" if k in library
+                      else "missing" if states.get(k) in ("needs_search", "failed", None) else "downloading")
+    low = _disliked_files(conn)
+    conn.close()
+    return render_template("picks.html", title=PICKS_NAME, picks=picks if job else [], low=low,
+                           weekly=get_setting("picks_weekly") == "1", running=_picks_state["running"],
+                           lb=bool(get_setting("listenbrainz_username").strip()), ai=bool(_ollama_base()))
+
+
+@app.route("/api/picks", methods=["GET", "POST"])
+def api_picks():
+    """GET: is a playlist being made, and how did the last one go. POST: make one."""
+    if request.method == "POST" and not _start_picks():
+        return jsonify({"ok": False, "error": "Already working on it"}), 409
+    return jsonify(dict(_picks_state))
+
+
+@app.route("/api/picks/weekly", methods=["POST"])
+def api_picks_weekly():
+    set_setting("picks_weekly", "1" if _json_body().get("on") else "0")
+    return jsonify({"ok": True})
+
+
+@app.route("/api/library/disliked/delete", methods=["POST"])
+def api_delete_disliked():
+    """Delete the chosen files. Only ones rated 1-2 stars are honoured."""
+    chosen = _json_body().get("paths")
+    if not isinstance(chosen, list):
+        return jsonify({"ok": False, "error": "paths must be a list"}), 400
+    chosen = {p for p in chosen if isinstance(p, str)}
+    conn = get_conn()
+    gone, errors, dropped = _delete_library_files(conn, [f for f in _disliked_files(conn) if f["path"] in chosen])
+    conn.commit()
+    conn.close()
+    with _lib_keys_lock:
+        _lib_keys_cache["at"] = 0.0
+    with _fs_index_lock:
+        _fs_index_cache["built_at"] = 0.0
+    threading.Thread(target=_after_playlist_remove, args=(dropped, "", ""), daemon=True).start()
+    if errors:
+        return jsonify({"ok": False, "deleted": len(gone),
+                        "error": f"Deleted {len(gone)}, but {len(errors)} could not be deleted"
+                                 f" ({errors[0].strerror or errors[0]})"}), 500
+    return jsonify({"ok": True, "deleted": len(gone)})
 
 
 @app.route("/api/discover/charts")

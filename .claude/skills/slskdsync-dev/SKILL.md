@@ -124,6 +124,10 @@ All providers return `(kind, list[TrackMeta])`. `TrackMeta` dataclass ~line 285.
   (Search/Discover render "queued" and hide download buttons).
 - `GET /api/status/sources` — cached (5 min) monochrome health; UI adds `no-mono`
   body class to hide TIDAL buttons when down.
+- `/picks` + `POST /api/picks` — the "Picked for You" playlist (`make_picks`): one
+  `import_jobs` row with `source='picks'`, refilled each run. The LLM only chooses from
+  candidates; its own ideas must match a Deezer search. `picks` logs every pick,
+  `dislikes` holds 1–2★ songs by name (survives deletion; synced from Navidrome per scan).
 - Pages: `/attention` (needs_search + bad flags + AcoustID <50% triage),
   `/stats` (history/format/AcoustID breakdown, linked from Settings).
 
