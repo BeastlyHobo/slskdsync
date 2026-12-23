@@ -1,0 +1,168 @@
+{% extends 'base.html' %}
+{% block content %}
+
+<div class="page-head">
+  <h1 class="page-title">Picked for You</h1>
+  <p class="page-sub">30 songs from what you play and rate: about half from your library, half new ones to download.</p>
+</div>
+
+<div class="pk-top">
+  <button type="button" class="rm-btn danger" id="pk-make" {{ 'disabled' if running }}>
+    {{- 'Choosing songs…' if running else ('Make a new one now' if picks else 'Make my playlist') -}}
+  </button>
+  <p class="pk-status" id="pk-status" role="status"></p>
+  <button type="button" class="set-toggle" id="pk-weekly" role="switch" aria-checked="{{ 'true' if weekly else 'false' }}">
+    Make a new one every week
+    <span class="switch" data-on="{{ '1' if weekly else '0' }}"><i></i></span>
+  </button>
+  {% if not lb %}
+  <p class="hint">Add your ListenBrainz username in <a href="/settings#set-listenbrainz">Settings</a> to get new songs. Without it, only songs you own are picked.</p>
+  {% endif %}
+  {% if not ai %}
+  <p class="hint">Set up your AI in <a href="/settings#set-aiassist">Settings</a> to have it choose. Until then, songs are ranked by your plays and ratings.</p>
+  {% endif %}
+</div>
+
+{% if picks %}
+<section class="pk-section">
+  <h2 class="pk-h">This playlist</h2>
+  <p class="hint">In Navidrome under this name. New songs join as they finish downloading.</p>
+  {% for p in picks %}
+  <div class="pk-row{{ ' off' if p.state in ('disliked', 'missing') }}">
+    <div class="missing-info">
+      <div class="missing-title">{{ p.title }}</div>
+      <div class="missing-sub">{{ p.artist }}</div>
+      <div class="pk-why">{{ p.reason }}</div>
+    </div>
+    {% if p.state == 'disliked' %}<span class="aid-badge aid-gray">Dropped</span>
+    {% elif p.state == 'missing' %}<span class="aid-badge aid-gray">Not found</span>
+    {% elif p.state == 'downloading' %}<span class="aid-badge aid-yellow">Downloading</span>
+    {% elif not p.owned %}<span class="aid-badge aid-green">New</span>{% endif %}
+  </div>
+  {% endfor %}
+</section>
+{% endif %}
+
+<section class="pk-section">
+  <h2 class="pk-h">How to steer it</h2>
+  <p class="hint">Rate songs in your music app. Ratings are read once a day, and again before each new playlist.</p>
+  <ul class="pk-rules">
+    <li><strong>4–5 stars or a heart</strong><span>More like this</span></li>
+    <li><strong>3 stars</strong><span>Taking a break: not picked, but not held against the artist</span></li>
+    <li><strong>1–2 stars</strong><span>Never picked again, and listed below</span></li>
+  </ul>
+</section>
+
+{% if low %}
+<section class="pk-section" id="pk-low">
+  <h2 class="pk-h">Rated 1–2 stars ({{ low|length }})</h2>
+  <p class="hint">Still on your server. Tick any you want to delete for good.</p>
+  <label class="rm-row rm-group"><input type="checkbox" id="pk-all"><span>Tick all</span></label>
+  {% for t in low %}
+  <label class="rm-row">
+    <input type="checkbox" class="pk-pick" data-path="{{ t.path }}" data-size="{{ t.size }}">
+    <span class="missing-info">
+      <span class="missing-title">{{ t.title }}</span>
+      <span class="missing-sub">{{ t.artist }}{% if t.album %} · {{ t.album }}{% endif %} · {{ t.user_rating }}★</span>
+    </span>
+  </label>
+  {% endfor %}
+  <p class="rm-error" id="pk-error" role="alert"></p>
+  <button type="button" class="rm-btn danger" id="pk-delete" disabled>No songs ticked</button>
+</section>
+{% endif %}
+
+<style>
+.pk-top, .pk-section { max-width: 640px; }
+.pk-top { display: flex; flex-direction: column; gap: 10px; margin-bottom: 24px; }
+.pk-section { margin-bottom: 28px; }
+.pk-h { font-size: var(--fs-title); margin-bottom: 4px; }
+.pk-section > .hint { margin-bottom: 10px; }
+.pk-status { font-size: var(--fs-body); color: var(--text-muted); }
+.pk-status:empty { display: none; }
+.pk-row { display: flex; align-items: center; gap: 10px; padding: 10px 0; border-bottom: 1px solid var(--border); }
+.pk-row .missing-info { flex: 1; min-width: 0; }
+.pk-row .aid-badge { flex-shrink: 0; }
+.pk-row.off .missing-info { opacity: .5; }
+.pk-why { font-size: var(--fs-caption); color: var(--text-muted); font-style: italic; margin-top: 3px; line-height: 1.35; }
+.pk-rules { list-style: none; padding: 0; margin: 0; }
+.pk-rules li { display: flex; flex-direction: column; gap: 2px; padding: 9px 0; border-bottom: 1px solid var(--border); font-size: var(--fs-body); }
+.pk-rules span { color: var(--text-muted); }
+#pk-low .rm-group { position: static; background: none; }
+#pk-delete { width: 100%; margin-top: 14px; }
+</style>
+
+<script>
+(function () {
+  const $ = id => document.getElementById('pk-' + id);
+  const make = $('make'), status = $('status');
+  const post = (url, body) => fetch(url, {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body || {}),
+  }).then(r => r.json());
+
+  function busy(on) {
+    make.disabled = on;
+    if (on) make.textContent = 'Choosing songs…';
+    status.textContent = on ? 'This can take a few minutes. You can leave this page.' : '';
+  }
+  function poll() {
+    setTimeout(() => fetch('/api/picks').then(r => r.json()).then(d => {
+      if (d.running) { poll(); return; }
+      if (d.ok) { sessionStorage.setItem('pk-done', d.message); location.reload(); return; }
+      busy(false);
+      make.textContent = 'Try again';
+      status.textContent = d.message;
+    }).catch(poll), 3000);
+  }
+  make.addEventListener('click', () => {
+    busy(true);
+    post('/api/picks').then(poll).catch(() => {
+      busy(false);
+      make.textContent = 'Try again';
+      status.textContent = 'Could not reach the server';
+    });
+  });
+  if (make.disabled) { busy(true); poll(); }
+  const done = sessionStorage.getItem('pk-done');
+  if (done) { sessionStorage.removeItem('pk-done'); status.textContent = done; }
+
+  const weekly = $('weekly');
+  function setWeekly(on) {
+    weekly.setAttribute('aria-checked', on);
+    weekly.querySelector('.switch').dataset.on = on ? '1' : '0';
+  }
+  weekly.addEventListener('click', () => {
+    const on = weekly.getAttribute('aria-checked') !== 'true';
+    setWeekly(on);
+    post('/api/picks/weekly', {on}).then(d => { if (!d.ok) throw 0; })
+      .catch(() => { setWeekly(!on); showToast('Could not save that'); });
+  });
+
+  if (!$('low')) return;
+  const boxes = [...document.querySelectorAll('.pk-pick')], del = $('delete');
+  function count() {
+    const on = boxes.filter(b => b.checked), n = on.length;
+    const mb = on.reduce((sum, b) => sum + Number(b.dataset.size), 0) / 1e6;
+    $('all').checked = n === boxes.length;
+    $('all').indeterminate = n > 0 && n < boxes.length;
+    del.disabled = !n;
+    del.textContent = n ? `Delete ${n} song${n !== 1 ? 's' : ''} (${mb >= 1000 ? (mb / 1000).toFixed(1) + ' GB' : Math.ceil(mb) + ' MB'})` : 'No songs ticked';
+  }
+  $('low').addEventListener('change', e => {
+    if (e.target === $('all')) boxes.forEach(b => { b.checked = e.target.checked; });
+    count();
+  });
+  del.addEventListener('click', () => {
+    const paths = boxes.filter(b => b.checked).map(b => b.dataset.path);
+    if (!confirm(`Delete ${paths.length} song${paths.length !== 1 ? 's' : ''} from your server? This can't be undone.`)) return;
+    del.disabled = true;
+    $('error').textContent = '';
+    post('/api/library/disliked/delete', {paths}).then(d => {
+      if (!d.ok) throw new Error(d.error);
+      location.reload();
+    }).catch(e => { $('error').textContent = e.message || 'Could not delete them'; count(); });
+  });
+  count();
+})();
+</script>
+{% endblock %}

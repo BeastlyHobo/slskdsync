@@ -23,7 +23,8 @@
 {% set total = job.m3u_total if job.m3u_total is not none else (job.total or 0) %}
 {% set pct = (have / total * 100) | int if total else 0 %}
 {% set complete = total and have >= total %}
-{% set source = {'spotify': 'Spotify', 'apple': 'Apple Music', 'tidal': 'TIDAL', 'deezer': 'Deezer'}.get(job.source, job.source) %}
+{% set picks = job.source == 'picks' %}
+{% set source = {'picks': 'Made for you', 'spotify': 'Spotify', 'apple': 'Apple Music', 'tidal': 'TIDAL', 'deezer': 'Deezer'}.get(job.source, job.source) %}
 <div class="pl-card {% if job.needs_fix %}expandable{% endif %}" id="plcard-{{ job.id }}">
   <div class="pl-header" onclick="togglePl({{ job.id }}, {{ 'true' if job.needs_fix else 'false' }})">
     {% if job.needs_fix %}<span class="pl-chevron">{{ ic.icon('chevron-right', 16) }}</span>{% endif %}
@@ -50,7 +51,9 @@
     {% endif %}
   </div>
   <div class="pl-actions-row">
-    {% if job.playlist_name and job.source_url %}
+    {% if picks %}
+    <a class="pl-regen-btn pl-sync" href="/picks">{{ ic.icon('sparkle', 14) }} See picks</a>
+    {% elif job.playlist_name and job.source_url %}
     <button class="pl-regen-btn pl-sync"
       onclick="syncNow({{ job.id }},this)" title="Re-check source, queue new songs, refresh M3U + Navidrome">{{ ic.icon('refresh', 14) }} Sync</button>
     {% elif not job.playlist_name %}
@@ -63,7 +66,7 @@
     <details class="menu">
       <summary class="pl-regen-btn" aria-label="More actions" title="More actions">{{ ic.icon('more', 18) }}</summary>
       <div class="menu-pop">
-        {% if job.source_url %}
+        {% if job.source_url and not picks %}
         <button class="menu-item" onclick="checkFresh({{ job.id }},this)">{{ ic.icon('search', 16) }} Check for new songs</button>
         {% endif %}
         {% if job.needs_fix %}
@@ -73,7 +76,7 @@
         <button class="menu-item" data-name="{{ job.playlist_name|e }}" onclick="regenM3u({{ job.id }},this.dataset.name,this)">{{ ic.icon('list', 16) }} Rebuild M3U</button>
         <button class="menu-item" data-name="{{ job.playlist_name|e }}" onclick="renamePl({{ job.id }},this)">{{ ic.icon('edit', 16) }} Rename</button>
         {% endif %}
-        {% if job.source_url %}
+        {% if job.source_url and not picks %}
         <a class="menu-item" href="{{ job.source_url }}" target="_blank" rel="noopener">{{ ic.icon('external', 16) }} Open original</a>
         {% endif %}
         <button class="menu-item danger" data-name="{{ job.playlist_name or job.source_url }}" onclick="removePl({{ job.id }},this.dataset.name)">{{ ic.icon('trash', 16) }} Remove…</button>
@@ -232,7 +235,8 @@ function removePl(jobId, name) {
       ? 'It stops syncing and disappears from Navidrome. Ticked songs are deleted from your server for good.'
       : 'It stops syncing and disappears from Navidrome. None of its songs are in your library.';
     rmEl('list').innerHTML =
-        rmGroup('Downloaded by this playlist', f => f.downloaded && !f.also_in, true)
+        rmGroup('Downloaded by this playlist', f => f.downloaded && !f.liked && !f.also_in, true)
+      + rmGroup('Downloaded by this playlist, and you like them', f => f.downloaded && f.liked && !f.also_in, false)
       + rmGroup('Not downloaded by this playlist', f => !f.downloaded && !f.also_in, false)
       + rmGroup('Kept: also in another playlist', f => f.also_in, null);
     rmEl('delete').hidden = !rmFiles.some(f => !f.also_in);
