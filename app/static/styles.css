@@ -2434,6 +2434,39 @@ a.pl-regen-btn { text-decoration: none; }
 
 .ms-btn:hover { filter: brightness(1.07); }
 
+/* Remove-playlist sheet: from the bottom on phones, centred on desktop */
+.rm-sheet {
+  width: 100%; max-width: 520px; max-height: calc(var(--app-h, 100dvh) * .9);
+  margin: auto auto 0; padding: 14px 16px calc(14px + var(--inset-bottom));
+  flex-direction: column; gap: 10px;
+  background: var(--surface-solid); color: var(--text);
+  border: 1px solid var(--border-strong); border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+}
+.rm-sheet[open] { display: flex; }
+.rm-sheet::backdrop { background: rgba(0,0,0,.62); }
+@media (min-width: 920px) { .rm-sheet { margin: auto; border-radius: var(--radius-lg); padding-bottom: 16px; } }
+.rm-sheet [hidden] { display: none; }
+.rm-head { display: flex; align-items: center; gap: 8px; }
+.rm-head h2 { flex: 1; min-width: 0; font-size: var(--fs-title); overflow-wrap: anywhere; }
+.rm-close { width: 44px; height: 44px; flex-shrink: 0; margin-right: -8px; color: var(--text-muted); }
+.rm-note { font-size: var(--fs-body); line-height: 1.45; color: var(--text-muted); }
+.rm-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.rm-row { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 5px 4px; border-bottom: 1px solid var(--border); }
+.rm-row input { width: 20px; height: 20px; flex-shrink: 0; accent-color: var(--accent-fill); }
+.rm-row .missing-info > span { display: block; }
+.rm-group {
+  position: sticky; top: 0; z-index: 1; min-height: 44px; background: var(--surface-solid);
+  font-size: var(--fs-caption); font-weight: 700; color: var(--text-muted);
+}
+.rm-error { font-size: var(--fs-body); color: var(--err); }
+.rm-error:empty, .rm-note:empty { display: none; }
+.rm-btn {
+  min-height: 48px; flex-shrink: 0; border-radius: var(--radius-pill); font-size: var(--fs-headline); font-weight: 700;
+  background: var(--surface2); border: 1px solid var(--border-strong); color: var(--text);
+}
+.rm-btn.danger { background: var(--accent-fill); border-color: transparent; color: var(--accent-contrast); }
+.rm-btn:disabled { opacity: .5; }
+
 /* ── Discover ────────────────────────────────────────────── */
 .shelf { margin-bottom: 1.75rem; }
 

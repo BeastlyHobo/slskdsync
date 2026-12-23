@@ -104,7 +104,9 @@
       <div class="track-sub" style="color:var(--ok);margin-top:2px">
         {{ ic.icon('check', 12) }} {{ t.local_path.split('/')[-1] }}
         {% if t.acoustid_score is not none %}
-          {% if t.acoustid_score < 0 %}
+          {% if t.acoustid_score == -2 %}
+            <span class="aid-badge aid-yellow">Other artist?</span>
+          {% elif t.acoustid_score < 0 %}
             <span class="aid-badge aid-gray">ID ?</span>
           {% elif t.acoustid_score == 0 %}
             <span class="aid-badge aid-red">Wrong song</span>

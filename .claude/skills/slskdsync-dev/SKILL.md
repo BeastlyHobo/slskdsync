@@ -109,7 +109,8 @@ All providers return `(kind, list[TrackMeta])`. `TrackMeta` dataclass ~line 285.
 
 - `POST /api/library/acoustid` `{scope: track|album|artist|playlist|all, …}` — starts
   bg job; poll `GET …/acoustid/status` (`{in_progress, done, total}`); fetch
-  `GET …/acoustid/scores` (`{id: score}` map). Score: <0 = unidentified, 0–1 = match.
+  `GET …/acoustid/scores` (`{id: score}` map). Score: -1 = unidentified,
+  -2 = same title but another artist (`AID_OTHER_ARTIST`), 0 = wrong song, 0–1 = match.
 - `POST /api/library/redownload` `{artist, title, album, query?}` — creates a
   1-track job with `force_overwrite=1` and optional `custom_search`.
 - `GET /api/library/track-info/<lib_id>` — disk details (size/bitrate/duration) via mutagen.
