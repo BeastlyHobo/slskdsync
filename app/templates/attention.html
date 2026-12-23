@@ -133,7 +133,7 @@
   <p class="att-hint">The title matches but the artist credit doesn’t. That’s usual for cast albums and soundtracks, where
     your file names the composer and AcoustID names the singer. It could also be a cover. These are never replaced automatically.</p>
   {% if deck|length > main_count %}
-  <button type="button" class="tri-start" data-group="other">{{ ic.icon('play', 16) }} Check {{ deck|length - main_count }} by ear</button>
+  <button type="button" class="tri-start" style="margin-bottom:.6rem" data-group="other">{{ ic.icon('play', 16) }} Check {{ deck|length - main_count }} by ear</button>
   {% endif %}
   {% for t in other_artist %}
   <div class="missing-row att-row" data-path="{{ t.path }}">
